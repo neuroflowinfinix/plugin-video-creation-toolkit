@@ -73,4 +73,5 @@ python tools/python/twixtor_edit.py render \
   --sheet .vct/edit/final_sheet.png
 ```
 
-- Open `final_sheet.png` straight from the rendered MP4, run `vct_qa` to confirm specs and EBU R128 loudness, and (when matching a reference video) run `scene_smart.py diff-ref --rendered out/edit_upload.mp4 --reference ref.mp4` for objective `SSIM`/`PSNR` metrics.
+- Open `final_sheet.png` straight from the rendered MP4, run `vct_qa` to confirm specs and EBU R128 loudness, and (when matching a reference video) run `scene_smart.py profile-style --input ref.mp4` for pacing/burst/tint/cut-to-kick benchmarks plus `scene_smart.py diff-ref --rendered out/edit_upload.mp4 --reference ref.mp4` for objective `SSIM`/`PSNR` metrics.
+- For high-impact After Effects–style VFX (optical-flow `rsmb_blur`, decaying Twitch shake + RGB split, Ghost echo trails, radial Ripple waves, Deep Glow, split-tone micro-clarity, `65ms` anticipation beat-lock, stacked mixed-font titles, and slowed-and-reverb audio), follow the **`ae-velocity-edit`** skill (`tools/python/ae_vfx.py` + `sfx_master.py --slowed-reverb`).

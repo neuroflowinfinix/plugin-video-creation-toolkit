@@ -628,6 +628,11 @@ def main() -> None:
     p_ap.add_argument("--fps", type=int, default=60)
     p_ap.add_argument("--yunet-model", default="")
 
+    p_ps = sub.add_parser("profile-style", help="Forensically measure pacing, optical-flow burst ratio, flashes, split-tone tint, and cut-to-kick offset")
+    p_ps.add_argument("--input", required=True, help="Reference video path")
+    p_ps.add_argument("--sheet", default="", help="Optional 4x4 contact sheet PNG output path")
+    p_ps.add_argument("--ffmpeg-path", default="ffmpeg")
+
     args = parser.parse_args()
 
     if args.command == "download-models":
@@ -644,6 +649,14 @@ def main() -> None:
         if not ref_p.is_file():
             fail(f"Reference video not found: {ref_p}")
         print(json.dumps(diff_reference(r_p, ref_p, args.ffmpeg_path), indent=2))
+        return
+
+    if args.command == "profile-style":
+        ip = Path(args.input).resolve()
+        if not ip.is_file():
+            fail(f"Input video not found: {ip}")
+        sh_p = Path(args.sheet).resolve() if args.sheet else None
+        print(json.dumps(profile_reference_style(ip, sheet_out=sh_p, ffmpeg_bin=args.ffmpeg_path), indent=2))
         return
 
     if args.command == "detect-scenes":
@@ -694,6 +707,156 @@ def main() -> None:
         sheet_p = Path(args.out_sheet).resolve() if args.out_sheet else None
         res = auto_plan_montage(clips, audio_p, Path(args.out_plan).resolve(), sheet_p, count=args.count, width=args.width, height=args.height, fps=args.fps, yunet_model=ym)
         print(json.dumps(res, indent=2))
+
+
+def profile_reference_style(video_path: Path, sheet_out: Path | None = None, ffmpeg_bin: str = "ffmpeg") -> dict[str, Any]:
+    """Measure pacing, blurred-cut peaks, optical-flow burst ratio, flashes, split-tone tint, and beat anticipation."""
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        fail(f"Could not open video: {video_path}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    n_fr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    dur = n_fr / max(fps, 1e-6)
+
+    step = 1 if n_fr <= 1800 else 2
+    mads: list[float] = []
+    lumas: list[float] = []
+    sats: list[float] = []
+    sharps: list[float] = []
+    flow_mags: list[float] = []
+    rb_hi: list[float] = []
+    rb_lo: list[float] = []
+    dup_cnt = 0
+    prev_g = None
+    idx = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if idx % step != 0:
+            idx += 1
+            continue
+        sh_h = max(16, int(round(180 * h / max(w, 1))))
+        sm = cv2.resize(fr, (180, sh_h), interpolation=cv2.INTER_AREA)
+        g = cv2.cvtColor(sm, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        hsv = cv2.cvtColor(sm, cv2.COLOR_BGR2HSV).astype(np.float32)
+        lumas.append(float(g.mean()))
+        sats.append(float(hsv[:, :, 1].mean()))
+        sharps.append(float(cv2.Laplacian(g, cv2.CV_32F).var()))
+        hi = g > 190
+        lo = g < 60
+        if np.any(hi):
+            rb_hi.append(float(sm[hi, 2].mean() - sm[hi, 0].mean()))
+        if np.any(lo):
+            rb_lo.append(float(sm[lo, 2].mean() - sm[lo, 0].mean()))
+        if prev_g is not None:
+            mad = float(np.mean(np.abs(g - prev_g)))
+            mads.append(mad)
+            if mad < 0.35:
+                dup_cnt += 1
+            if idx % (step * 2) == 0:
+                fl = cv2.calcOpticalFlowFarneback(prev_g, g, None, 0.5, 2, 11, 2, 5, 1.1, 0)
+                flow_mags.append(float(np.mean(np.hypot(fl[:, :, 0], fl[:, :, 1]))))
+        prev_g = g
+        idx += 1
+    cap.release()
+
+    mads_np = np.array(mads, dtype=np.float32) if mads else np.zeros(1, dtype=np.float32)
+    lumas_np = np.array(lumas, dtype=np.float32) if lumas else np.zeros(1, dtype=np.float32)
+    thr = max(18.0, float(np.percentile(mads_np, 95)))
+    cut_peaks: list[float] = []
+    for i in range(1, max(1, len(mads_np) - 1)):
+        if mads_np[i] >= thr and mads_np[i] >= mads_np[i - 1] and mads_np[i] >= mads_np[i + 1]:
+            t_s = round((i * step) / fps, 3)
+            if not cut_peaks or (t_s - cut_peaks[-1]) > 0.28:
+                cut_peaks.append(t_s)
+    gaps = [round(cut_peaks[i + 1] - cut_peaks[i], 3) for i in range(len(cut_peaks) - 1)]
+
+    flashes: list[float] = []
+    for i in range(2, max(2, len(lumas_np) - 2)):
+        loc = float(np.median(lumas_np[max(0, i - 4) : min(len(lumas_np), i + 5)]))
+        if float(lumas_np[i]) - loc > 22.0:
+            flashes.append(round((i * step) / fps, 3))
+
+    p50 = float(np.percentile(flow_mags, 50)) if flow_mags else 0.0
+    p90 = float(np.percentile(flow_mags, 90)) if flow_mags else 0.0
+    p_max = float(np.max(flow_mags)) if flow_mags else 0.0
+    audio_info: dict[str, Any] = {}
+    beat_py = Path(__file__).resolve().parent / "beat_sync.py"
+    if beat_py.is_file():
+        b_proc = subprocess.run(
+            [sys.executable, str(beat_py), "--input", str(video_path), "--fps", f"{fps:.3f}", "--ffmpeg-path", ffmpeg_bin],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+        )
+        if b_proc.returncode == 0:
+            try:
+                bd = json.loads(b_proc.stdout.strip().splitlines()[-1])
+                audio_info = {
+                    "bpm": bd.get("bpm"),
+                    "primaryDropSec": bd.get("primaryDropSec"),
+                    "kickCount": bd.get("kickCount"),
+                }
+                kicks = bd.get("kickTimesSec") or []
+                if kicks and cut_peaks:
+                    k_arr = np.array(kicks, dtype=np.float64)
+                    offs = [float(np.min(np.abs(k_arr - p))) * 1000.0 for p in cut_peaks]
+                    audio_info["cutToKickOffsetMs"] = {
+                        "median": round(float(np.median(offs)), 1),
+                        "p75": round(float(np.percentile(offs, 75)), 1),
+                        "min": round(float(np.min(offs)), 1),
+                    }
+            except (json.JSONDecodeError, IndexError):
+                audio_info = {}
+
+    if sheet_out is not None and dur > 0:
+        sheet_out.parent.mkdir(parents=True, exist_ok=True)
+        cap = cv2.VideoCapture(str(video_path))
+        tw, th = 270, max(64, int(round(270 * h / max(w, 1))))
+        tiles = []
+        for k in range(16):
+            t = (k + 0.5) * dur / 16.0
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * fps)))
+            ok, fr = cap.read()
+            if not ok:
+                fr = np.zeros((max(1, h), max(1, w), 3), dtype=np.uint8)
+            sm = cv2.resize(fr, (tw, th), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(sm, (0, 0), (tw, 24), (0, 0, 0), -1)
+            cv2.putText(sm, f"{t:.2f}s", (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+            tiles.append(sm)
+        cap.release()
+        cv2.imwrite(str(sheet_out), np.vstack([np.hstack(tiles[r * 4 : (r + 1) * 4]) for r in range(4)]))
+
+    return {
+        "ok": True,
+        "inputPath": str(video_path),
+        "sheetPath": str(sheet_out) if sheet_out else None,
+        "width": w,
+        "height": h,
+        "fps": round(fps, 3),
+        "durationSec": round(dur, 3),
+        "duplicateRatio": round(dup_cnt / max(len(mads), 1), 4),
+        "lumaMean": round(float(lumas_np.mean()), 2),
+        "lumaStd": round(float(lumas_np.std()), 2),
+        "saturationMean": round(float(np.mean(sats)) if sats else 0.0, 2),
+        "sharpnessMedian": round(float(np.median(sharps)) if sharps else 0.0, 2),
+        "shadowTintRB": round(float(np.mean(rb_lo)) if rb_lo else 0.0, 2),
+        "highlightTintRB": round(float(np.mean(rb_hi)) if rb_hi else 0.0, 2),
+        "flowMagP50": round(p50, 3),
+        "flowMagP90": round(p90, 3),
+        "flowMagMax": round(p_max, 3),
+        "flowBurstRatio": round(p90 / max(p50, 1e-3), 2),
+        "cutPeaksCount": len(cut_peaks),
+        "cutPeaksSec": cut_peaks,
+        "medianCutGapSec": round(float(np.median(gaps)), 3) if gaps else None,
+        "flashSpikeCount": len(flashes),
+        "flashSpikesSec": flashes,
+        "audio": audio_info,
+    }
 
 
 if __name__ == "__main__":

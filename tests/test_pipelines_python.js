@@ -673,3 +673,118 @@ print(json.dumps({"ok": True}))
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("ae_vfx.py VFX engine, beat_sync.py MP4 container fallback, scene_smart.py profile-style, and sfx_master.py --slowed-reverb", () => {
+  const pyBin = findPython3();
+  assert.ok(pyBin, "Python >= 3.9 is required");
+  const aeVfxPy = path.join(PY_TOOLS_DIR, "ae_vfx.py");
+  const sceneSmartPy = path.join(PY_TOOLS_DIR, "scene_smart.py");
+  const sfxMasterPy = path.join(PY_TOOLS_DIR, "sfx_master.py");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vct-ae-vfx-"));
+
+  try {
+    const unitScript = `
+import json, sys
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, r"${PY_TOOLS_DIR}")
+import ae_vfx as vx
+
+# Anticipation beat-lock pulls cuts 65ms before kick hits
+snapped = vx.anticipation_snap_times([0.02, 1.00, 2.50], anticipation_ms=65.0)
+assert snapped == [0.0, 0.935, 2.435], snapped
+
+# AE speed-graph velocity curves stay strictly <= max_vel with steep burst-to-hold contrast
+for c in ("steep_s", "snap_tail", "smooth_u"):
+    curve = vx.ae_graph_velocity(30, curve=c, min_vel=0.22, max_vel=1.00)
+    assert len(curve) == 30 and max(curve) <= 1.00 and min(curve) >= 0.22
+    assert curve[0] > curve[len(curve) // 2], (c, curve[0], curve[len(curve) // 2])
+
+# VFX operators preserve shape and dtype
+base = np.full((120, 180, 3), 100, dtype=np.uint8)
+base[40:80, 60:120] = 225
+flow = np.zeros((120, 180, 2), dtype=np.float32)
+flow[:, :, 0] = 6.0
+for out in (
+    vx.rsmb_blur(base, flow, shutter=0.65, samples=5),
+    vx.twitch_shake(base, 0.8, 1.23, seed=2),
+    vx.ghost_echo(base, 0.7),
+    vx.ripple_wave(base, 0.8, phase=1.4),
+    vx.deep_glow(base, thresh=180, intensity=0.28),
+    vx.impact_flash(base, 0.12),
+    vx.dip_to_black(base, 0.5),
+    vx.clarity_split_grade(base, "warm_noir"),
+    vx.clarity_split_grade(base, "crisp_dark"),
+    vx.clarity_split_grade(base, "neutral_hd"),
+):
+    assert out.shape == base.shape and out.dtype == np.uint8
+
+# Stacked mixed-font kinetic title renders transparent RGBA PNG
+title_p = Path(r"${tmpRoot}") / "title.png"
+vx.render_stacked_kinetic_title(title_p, eyebrow="ACT ONE", hero="IMPACT", script="clean finish", width=540, height=960)
+assert title_p.is_file() and title_p.stat().st_size > 1000
+print(json.dumps({"ok": True}))
+`;
+    const unitRes = runPython(pyBin, ["-c", unitScript]);
+    assert.equal(unitRes.status, 0, unitRes.stderr);
+    assert.equal(JSON.parse(unitRes.stdout.trim()).ok, true);
+
+    const presetsRes = runPython(pyBin, [aeVfxPy, "presets"]);
+    assert.equal(presetsRes.status, 0, presetsRes.stderr);
+    assert.equal(JSON.parse(presetsRes.stdout).ok, true);
+
+    const ffCheck = spawnSync("ffmpeg", ["-version"], { encoding: "utf8" });
+    if (ffCheck.status === 0) {
+      const srcMp4 = path.join(tmpRoot, "sample.mp4");
+      const gen = spawnSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc=duration=3:size=160x284:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=110:duration=3:sample_rate=48000",
+        "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest", srcMp4
+      ], { encoding: "utf8" });
+      assert.equal(gen.status, 0, gen.stderr);
+
+      // beat_sync.py decodes MP4 containers via automatic FFmpeg WAV extraction
+      const bsRes = runPython(pyBin, [BEAT_SYNC_PY, "--input", srcMp4, "--fps", "60"]);
+      assert.equal(bsRes.status, 0, bsRes.stderr);
+      const bsJson = JSON.parse(bsRes.stdout.trim().split("\n").at(-1));
+      assert.equal(bsJson.ok, true);
+
+      // scene_smart.py profile-style produces full forensic JSON + 4x4 sheet
+      const sheetPng = path.join(tmpRoot, "prof_sheet.png");
+      const psRes = runPython(pyBin, [sceneSmartPy, "profile-style", "--input", srcMp4, "--sheet", sheetPng]);
+      assert.equal(psRes.status, 0, psRes.stderr);
+      const psJson = JSON.parse(psRes.stdout);
+      assert.equal(psJson.ok, true);
+      assert.ok(fs.existsSync(sheetPng) && fs.statSync(sheetPng).size > 1000);
+
+      // ae_vfx.py apply-clip processes video with RSMB + grade + Twitch/Ghost/Ripple/Flash
+      const fxMp4 = path.join(tmpRoot, "fx.mp4");
+      const fxRes = runPython(pyBin, [
+        aeVfxPy, "apply-clip", "--input", srcMp4, "--out", fxMp4,
+        "--grade", "warm_noir", "--rsmb", "0.5",
+        "--twitch-at", "0.5", "--ghost-at", "0.5", "--ripple-at", "1.0", "--flash-at", "0.5"
+      ]);
+      assert.equal(fxRes.status, 0, fxRes.stderr);
+      assert.equal(JSON.parse(fxRes.stdout).ok, true);
+      assert.ok(fs.existsSync(fxMp4) && fs.statSync(fxMp4).size > 0);
+
+      // sfx_master.py --slowed-reverb stretches duration and keeps peak safe
+      const srWav = path.join(tmpRoot, "slowed.wav");
+      const srRes = runPython(pyBin, [
+        sfxMasterPy, "mix", "--input", srcMp4, "--out", srWav,
+        "--slowed-reverb", "--speed-factor", "0.88", "--reverb-wet", "0.24",
+        "--fade-out", "0.5", "--sfx-tail-guard", "0.5"
+      ]);
+      assert.equal(srRes.status, 0, srRes.stderr);
+      const srJson = JSON.parse(srRes.stdout);
+      assert.equal(srJson.ok, true);
+      assert.equal(srJson.slowedReverb, true);
+      assert.ok(srJson.durationSec > 3.1, `expected stretched duration > 3.1s, got ${srJson.durationSec}`);
+      assert.ok(srJson.truePeakDbfs <= -1.0, `peak exceeded -1.0 dBFS: ${srJson.truePeakDbfs}`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

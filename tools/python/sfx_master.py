@@ -179,10 +179,36 @@ def mix_and_master(
     gain_db: float = 0.5,
     limiter_ceiling: float = 0.82,
     duration_sec: float | None = None,
+    slowed_reverb: bool = False,
+    speed_factor: float = 0.88,
+    reverb_wet: float = 0.24,
 ) -> dict[str, Any]:
     import numpy as np  # type: ignore
 
-    bed = decode_to_stereo_f32(music_path, ffmpeg_bin=ffmpeg_bin, duration_sec=duration_sec).copy()
+    src_for_mix = music_path
+    sr_tmp: Path | None = None
+    if slowed_reverb:
+        sf = max(0.65, min(1.0, float(speed_factor)))
+        wet = max(0.05, min(0.60, float(reverb_wet)))
+        fd, name = tempfile.mkstemp(suffix=".wav")
+        import os
+        os.close(fd)
+        sr_tmp = Path(name)
+        sr_filter = (
+            f"asetrate={int(round(SAMPLE_RATE * sf))},aresample={SAMPLE_RATE},"
+            f"aecho=0.82:{min(0.92, 0.55 + wet):.2f}:48|96|152:{wet:.2f}|{wet * 0.72:.2f}|{wet * 0.45:.2f}"
+        )
+        _run_ffmpeg_capture(
+            [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(music_path), "-ac", "2", "-ar", str(SAMPLE_RATE), "-af", sr_filter, "-c:a", "pcm_s16le", str(sr_tmp)],
+            "slowed-reverb",
+        )
+        src_for_mix = sr_tmp
+
+    try:
+        bed = decode_to_stereo_f32(src_for_mix, ffmpeg_bin=ffmpeg_bin, duration_sec=duration_sec).copy()
+    finally:
+        if sr_tmp is not None:
+            sr_tmp.unlink(missing_ok=True)
     total_dur = bed.shape[0] / SAMPLE_RATE
     cutoff_sec = max(0.0, total_dur - max(0.0, sfx_tail_guard_sec)) if sfx_tail_guard_sec > 0 else total_dur
     sfx_bus = np.zeros_like(bed)
@@ -237,6 +263,8 @@ def mix_and_master(
         "durationSec": round(total_dur, 4),
         "sampleRate": SAMPLE_RATE,
         "channels": 2,
+        "slowedReverb": bool(slowed_reverb),
+        "speedFactor": round(float(speed_factor), 3) if slowed_reverb else 1.0,
         "gainDb": gain_db,
         "limiterCeiling": limiter_ceiling,
         "events": events,
@@ -274,6 +302,9 @@ def main() -> None:
     p_mix.add_argument("--gain-db", type=float, default=0.5, help="Pre-limiter gain in dB (default: 0.5)")
     p_mix.add_argument("--limiter", type=float, default=0.82, help="Linear peak ceiling (0.82 ~ -1.7 dBFS)")
     p_mix.add_argument("--duration", type=float, default=None, help="Optional duration trim in seconds")
+    p_mix.add_argument("--slowed-reverb", action="store_true", help="Apply pitch-down slowed + stereo hall reverb before mastering")
+    p_mix.add_argument("--speed-factor", type=float, default=0.88, help="Slowed playback rate in [0.65, 1.0] (default: 0.88)")
+    p_mix.add_argument("--reverb-wet", type=float, default=0.24, help="Hall reverb wet mix in [0.05, 0.60] (default: 0.24)")
     p_mix.add_argument("--ffmpeg-path", default="ffmpeg")
 
     args = parser.parse_args()
@@ -282,6 +313,8 @@ def main() -> None:
         fail(f"Input audio not found: {input_path}")
     if not (0.05 <= float(args.limiter) <= 1.0):
         fail("--limiter must be in [0.05, 1.0].")
+    if not (0.65 <= float(args.speed_factor) <= 1.0):
+        fail("--speed-factor must be in [0.65, 1.0].")
 
     try:
         import numpy as np  # noqa: F401  # type: ignore
@@ -312,6 +345,9 @@ def main() -> None:
         gain_db=float(args.gain_db),
         limiter_ceiling=float(args.limiter),
         duration_sec=args.duration,
+        slowed_reverb=bool(args.slowed_reverb),
+        speed_factor=float(args.speed_factor),
+        reverb_wet=float(args.reverb_wet),
     )
     print(json.dumps(result, indent=2))
 

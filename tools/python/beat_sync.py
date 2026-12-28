@@ -7,7 +7,9 @@ import argparse
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 from typing import Any
 
 
@@ -21,6 +23,32 @@ def slugify(name: str) -> str:
     return cleaned or "audio"
 
 
+def _load_audio_with_container_fallback(input_path: Path, librosa_mod: Any, ffmpeg_bin: str = "ffmpeg") -> tuple[Any, int]:
+    try:
+        return librosa_mod.load(str(input_path), sr=None, mono=True)
+    except Exception as direct_exc:
+        tmp_fd, tmp_name = tempfile.mkstemp(suffix=".wav")
+        Path(tmp_name).unlink(missing_ok=True)
+        tmp_wav = Path(tmp_name)
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(input_path), "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(tmp_wav)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+            )
+            if proc.returncode != 0 or not tmp_wav.is_file() or tmp_wav.stat().st_size == 0:
+                fail(f"Failed to load audio from {input_path}: {direct_exc} (ffmpeg fallback: {(proc.stderr or '').strip()[:240]})")
+            return librosa_mod.load(str(tmp_wav), sr=None, mono=True)
+        except FileNotFoundError:
+            fail(f"Failed to load audio from {input_path}: {direct_exc} (binary '{ffmpeg_bin}' not found for container extraction)")
+        finally:
+            try:
+                import os
+                os.close(tmp_fd)
+            except OSError:
+                pass
+            tmp_wav.unlink(missing_ok=True)
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -30,6 +58,7 @@ def main() -> None:
     parser.add_argument("--fps", type=float, default=30.0, help="Project FPS for frame alignment (default: 30)")
     parser.add_argument("--sensitivity", type=float, default=0.5, help="Onset sensitivity 0.1..1.0 (default: 0.5)")
     parser.add_argument("--out-dir", default="", help="Optional output directory for beat_sync JSON artifact")
+    parser.add_argument("--ffmpeg-path", default="ffmpeg", help="FFmpeg binary for video container audio extraction")
     args = parser.parse_args()
 
     input_path = Path(args.input).resolve()
@@ -46,10 +75,7 @@ def main() -> None:
     except ImportError as exc:
         fail(f"Missing audio analysis dependency ({exc.name}). Install with: pip install librosa numpy")
 
-    try:
-        y, sr = librosa.load(str(input_path), sr=None, mono=True)
-    except Exception as exc:
-        fail(f"Failed to load audio from {input_path}: {exc}")
+    y, sr = _load_audio_with_container_fallback(input_path, librosa, ffmpeg_bin=args.ffmpeg_path)
 
     if y is None or y.size == 0 or not sr or sr <= 0:
         fail(f"Audio stream is empty (0 samples) in {input_path}.")
