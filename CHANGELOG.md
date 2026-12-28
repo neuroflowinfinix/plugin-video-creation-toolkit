@@ -10,7 +10,10 @@ All notable changes to `antigravity-plugin-video-creation-toolkit` will be docum
 - **Reference-Edit Breakdown & Parity Metrics:** Added a local, credit-free workflow to analyze pacing, cut timestamps, caption layout, transitions, and beat drops from any user-supplied reference video, plus objective SSIM and PSNR comparison checks.
 - **Visual Timeline Review Strips:** Added a single-image timeline composite generator combining filmstrip thumbnails, audio waveforms, word labels, and shaded cut candidates so edit boundaries can be reviewed quickly before rendering.
 - **Color-Grading Presets & Automatic Adjustment:** Added seven curated color-grading looks alongside automatic exposure, contrast, saturation, and HDR-to-SDR tone-mapping support.
-- **Smoother Talking-Head Rough Cuts & Short-Form Captions:** Added filler-word trimming, configurable cut-edge padding, smooth 30ms anti-pop audio edge fades at every cut, and automatic punchy two-word uppercase vertical caption files.
+- **Smoother Talking-Head Rough Cuts & Short-Form Captions:** Added filler-word trimming, configurable cut-edge padding, smooth 30ms anti-pop audio edge fades at every cut, automatic punchy two-word uppercase vertical captions, optional word-aligned transcription and speaker-turn detection for multi-person interviews, and emphasis-aware caption role tagging.
+- **Lossless Clip Trimming & Merging:** Added keyframe-aware extraction and concatenation so long high-resolution source recordings can be trimmed into clean clips rapidly without generational quality loss (with an optional frame-exact re-encode mode).
+- **Procedural Sound-Design & Loudness Mastering:** Added automatic drop risers, sub-bass impacts, pre-rolled transition whooshes, finale blooms, smooth tail fade-outs, and broadcast-safe peak limiting with integrated loudness verification.
+- **Velocity-Matched Transitions, Seam Flow Checks & Frozen-Frame Cleanup:** Added directional velocity-matched and zoom-through transitions with dark stage-ground protection against white flashes, automatic seam direction checking to prevent jarring back-and-forth flips, automatic removal of repeated frozen frames before slow-motion interpolation, and subtle cinema highlight bloom.
 
 ## [2.1.0] - 2026-12-23
 

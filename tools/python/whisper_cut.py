@@ -149,13 +149,127 @@ def transcribe_with_openai_whisper(input_path: Path, model_name: str, language: 
     return meta, words, segments
 
 
-def run_transcription(input_path: Path, model_name: str, language: str | None, initial_prompt: str | None = None, use_vad: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+def transcribe_with_whisperx(
+    input_path: Path,
+    model_name: str,
+    language: str | None,
+    diarize: bool = False,
+    hf_token_env: str = "HF_TOKEN",
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    import os
+
+    import whisperx  # type: ignore
+
+    device = "cpu"
+    compute_type = "int8"
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            device = "cuda"
+            compute_type = "float16"
+    except ImportError:
+        pass
+
+    audio = whisperx.load_audio(str(input_path))
+    model = whisperx.load_model(model_name, device=device, compute_type=compute_type, language=language or None)
+    raw_res = model.transcribe(audio, batch_size=8 if device == "cuda" else 2, language=language or None)
+    detected_lang = raw_res.get("language") or language or "en"
+
+    # Wav2Vec2 forced alignment upgrades utterance-level timing to accurate word timestamps.
+    aligned_res = raw_res
+    try:
+        align_model, align_meta = whisperx.load_align_model(language_code=detected_lang, device=device)
+        aligned_res = whisperx.align(raw_res.get("segments") or [], align_model, align_meta, audio, device, return_char_alignments=False)
+    except Exception:
+        aligned_res = raw_res
+
+    if diarize:
+        token = os.environ.get(hf_token_env, "").strip()
+        if not token:
+            fail(f"--diarize requires environment variable '{hf_token_env}' to be set with a Hugging Face token for pyannote.")
+        diarize_cls = getattr(whisperx, "DiarizationPipeline", None)
+        if diarize_cls is None:
+            from whisperx.diarize import DiarizationPipeline as diarize_cls  # type: ignore
+        diarize_model = diarize_cls(use_auth_token=token, device=device)
+        diarize_segments = diarize_model(audio)
+        aligned_res = whisperx.assign_word_speakers(diarize_segments, aligned_res)
+
+    words: list[dict[str, Any]] = []
+    segments: list[dict[str, Any]] = []
+    for seg in aligned_res.get("segments") or []:
+        seg_start = round(float(seg.get("start") or 0.0), 3)
+        seg_end = round(float(seg.get("end") or seg_start), 3)
+        speaker = str(seg["speaker"]) if seg.get("speaker") else None
+        seg_entry: dict[str, Any] = {"startSec": seg_start, "endSec": seg_end, "text": str(seg.get("text") or "").strip()}
+        if speaker:
+            seg_entry["speaker"] = speaker
+        segments.append(seg_entry)
+        for w in seg.get("words") or []:
+            tok = str(w.get("word") or "").strip()
+            if not tok or w.get("start") is None or w.get("end") is None:
+                continue
+            w_entry: dict[str, Any] = {
+                "word": tok,
+                "startSec": round(float(w["start"]), 3),
+                "endSec": round(float(w["end"]), 3),
+                "probability": round(float(w.get("score") or 0.0), 3),
+            }
+            w_spk = str(w["speaker"]) if w.get("speaker") else speaker
+            if w_spk:
+                w_entry["speaker"] = w_spk
+            words.append(w_entry)
+
+    dur = round(float(segments[-1]["endSec"]), 3) if segments else 0.0
+    meta = {
+        "engine": "whisperx",
+        "language": detected_lang,
+        "languageProbability": None,
+        "durationSec": dur,
+        "diarized": bool(diarize),
+    }
+    return meta, words, segments
+
+
+def run_transcription(
+    input_path: Path,
+    model_name: str,
+    language: str | None,
+    initial_prompt: str | None = None,
+    use_vad: bool = True,
+    backend: str = "auto",
+    diarize: bool = False,
+    hf_token_env: str = "HF_TOKEN",
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    if backend == "whisperx":
+        try:
+            return transcribe_with_whisperx(input_path, model_name, language, diarize=diarize, hf_token_env=hf_token_env)
+        except ImportError as wx_exc:
+            fail(f"Requested backend 'whisperx' is not installed ({wx_exc}). Install with: pip install whisperx")
+
+    if backend == "auto":
+        try:
+            return transcribe_with_whisperx(input_path, model_name, language, diarize=diarize, hf_token_env=hf_token_env)
+        except ImportError as wx_exc:
+            if wx_exc.name and wx_exc.name != "whisperx":
+                fail(f"Failed to load 'whisperx' dependency '{wx_exc.name}': {wx_exc}")
+            if diarize:
+                fail("--diarize requires 'whisperx'. Install with: pip install whisperx")
+
+    if backend == "openai-whisper":
+        try:
+            return transcribe_with_openai_whisper(input_path, model_name, language, initial_prompt=initial_prompt)
+        except ImportError as ow_exc:
+            fail(f"Requested backend 'openai-whisper' is not installed ({ow_exc}).")
+
     try:
         return transcribe_with_faster_whisper(input_path, model_name, language, initial_prompt=initial_prompt, use_vad=use_vad)
     except ImportError as fw_exc:
         if fw_exc.name and fw_exc.name != "faster_whisper":
             fail(f"Failed to load 'faster-whisper' dependency '{fw_exc.name}': {fw_exc}")
         fw_msg = str(fw_exc)
+        if backend == "faster-whisper":
+            fail(f"Requested backend 'faster-whisper' is not installed ({fw_msg}). Install with: pip install faster-whisper")
 
     try:
         return transcribe_with_openai_whisper(input_path, model_name, language, initial_prompt=initial_prompt)
@@ -163,8 +277,8 @@ def run_transcription(input_path: Path, model_name: str, language: str | None, i
         if ow_exc.name and ow_exc.name != "whisper":
             fail(f"Failed to load 'openai-whisper' dependency '{ow_exc.name}': {ow_exc}")
         fail(
-            f"Neither 'faster-whisper' ({fw_msg}) nor 'openai-whisper' ({ow_exc}) is installed. "
-            "Install with: pip install faster-whisper"
+            f"No speech backend installed ('whisperx', 'faster-whisper' [{fw_msg}], or 'openai-whisper' [{ow_exc}]). "
+            "Install with: pip install whisperx  OR  pip install faster-whisper"
         )
 
 
@@ -473,6 +587,54 @@ def build_filter_complex(
     return "\n".join(lines) + "\n"
 
 
+def build_speaker_turns(words: list[dict[str, Any]], max_gap_sec: float = 0.65) -> list[dict[str, Any]]:
+    """Group consecutive words sharing a speaker ID into switch-friendly camera turns."""
+    turns: list[dict[str, Any]] = []
+    for w in words:
+        spk = str(w.get("speaker") or "").strip()
+        if not spk:
+            continue
+        start = round(float(w["startSec"]), 3)
+        end = round(float(w["endSec"]), 3)
+        txt = str(w.get("word") or "").strip()
+        if not txt:
+            continue
+        if turns and turns[-1]["speaker"] == spk and (start - turns[-1]["endSec"]) <= max_gap_sec:
+            turns[-1]["endSec"] = max(turns[-1]["endSec"], end)
+            turns[-1]["text"] = (turns[-1]["text"] + " " + txt).strip()
+            turns[-1]["wordCount"] += 1
+        else:
+            turns.append({"speaker": spk, "startSec": start, "endSec": end, "text": txt, "wordCount": 1})
+    return turns
+
+
+def classify_caption_roles(
+    words: list[dict[str, Any]],
+    filler_tokens: frozenset[str] = DEFAULT_FILLER_TOKENS,
+    min_embed_gap_sec: float = 1.6,
+) -> list[dict[str, Any]]:
+    """Tag words using HyperFrames drop/rail/embed overlay doctrine (embed kept scarce and spaced)."""
+    tagged: list[dict[str, Any]] = []
+    last_embed_end = -1e9
+    for w in words:
+        item = dict(w)
+        raw = str(item.get("word") or "").strip()
+        tok = _clean_token(raw)
+        start = float(item.get("startSec") or 0.0)
+        end = float(item.get("endSec") or start)
+        emph = bool(re.search(r"[!?]", raw)) or (len(raw) >= 4 and raw.isupper())
+        if tok in filler_tokens:
+            role = "drop"
+        elif emph and (start - last_embed_end) >= min_embed_gap_sec:
+            role = "embed"
+            last_embed_end = end
+        else:
+            role = "rail"
+        item["captionRole"] = role
+        tagged.append(item)
+    return tagged
+
+
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -482,6 +644,14 @@ def main() -> None:
     parser.add_argument("--out-dir", default="", help="Output directory (defaults to .vct/transcripts/<slug>)")
     parser.add_argument("--language", default="", help="Optional language code (e.g. en, hi, ur)")
     parser.add_argument("--model", default="base", help="Whisper model size (default: base)")
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "whisperx", "faster-whisper", "openai-whisper"),
+        default="auto",
+        help="ASR backend selection (auto prefers whisperx when installed)",
+    )
+    parser.add_argument("--diarize", action="store_true", help="Enable pyannote speaker diarization (requires whisperx)")
+    parser.add_argument("--hf-token-env", default="HF_TOKEN", help="Env var holding Hugging Face token for diarization")
     parser.add_argument("--detect-silences", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--min-silence-ms", type=int, default=450)
     parser.add_argument("--detect-retakes", action=argparse.BooleanOptionalAction, default=True)
@@ -516,7 +686,18 @@ def main() -> None:
 
     probed_dur, has_video = probe_media_info(input_path, args.ffprobe_path)
     lang = args.language.strip().lower() or None
-    meta, words, segments = run_transcription(input_path, model_name, lang, initial_prompt=(args.initial_prompt or "").strip() or None, use_vad=bool(args.vad))
+    meta, raw_words, segments = run_transcription(
+        input_path,
+        model_name,
+        lang,
+        initial_prompt=(args.initial_prompt or "").strip() or None,
+        use_vad=bool(args.vad),
+        backend=str(args.backend),
+        diarize=bool(args.diarize),
+        hf_token_env=str(args.hf_token_env),
+    )
+    words = classify_caption_roles(raw_words)
+    speaker_turns = build_speaker_turns(words)
 
     total_duration = probed_dur or meta.get("durationSec") or (words[-1]["endSec"] if words else 0.0)
     raw_cuts: list[dict[str, Any]] = []
@@ -532,6 +713,7 @@ def main() -> None:
 
     words_json_path = out_dir / "words.json"
     cuts_json_path = out_dir / "cuts.json"
+    speakers_json_path = out_dir / "speakers.json"
     srt_path = out_dir / "transcript.srt"
     short_srt_path = out_dir / "captions_short.srt"
     filter_path = out_dir / "filter_complex.txt"
@@ -541,10 +723,15 @@ def main() -> None:
             {
                 "engine": meta["engine"], "model": model_name,
                 "language": meta["language"], "languageProbability": meta["languageProbability"],
+                "diarized": bool(meta.get("diarized")),
                 "durationSec": total_duration, "words": words, "segments": segments,
             },
             indent=2, ensure_ascii=False,
         ) + "\n",
+        encoding="utf-8",
+    )
+    speakers_json_path.write_text(
+        json.dumps({"inputPath": str(input_path), "speakerCount": len({t["speaker"] for t in speaker_turns}), "turns": speaker_turns}, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     cuts_json_path.write_text(
@@ -572,12 +759,19 @@ def main() -> None:
         "model": model_name,
         "language": meta["language"],
         "languageProbability": meta["languageProbability"],
+        "diarized": bool(meta.get("diarized")),
+        "speakerCount": len({t["speaker"] for t in speaker_turns}),
         "inputPath": str(input_path),
         "slug": slug,
         "outDir": str(out_dir),
         "durationSec": total_duration,
         "wordCount": len(words),
         "segmentCount": len(segments),
+        "captionRoles": {
+            "drop": sum(1 for w in words if w.get("captionRole") == "drop"),
+            "rail": sum(1 for w in words if w.get("captionRole") == "rail"),
+            "embed": sum(1 for w in words if w.get("captionRole") == "embed"),
+        },
         "cutCount": len(cuts),
         "silenceCutCount": sum(1 for c in cuts if c["reason"] == "silence"),
         "fillerCutCount": sum(1 for c in cuts if c["reason"] == "filler"),
@@ -588,6 +782,7 @@ def main() -> None:
         "cutsPreview": cuts[:25],
         "artifacts": {
             "wordsJson": str(words_json_path),
+            "speakersJson": str(speakers_json_path),
             "cutsJson": str(cuts_json_path),
             "transcriptSrt": str(srt_path),
             "captionsShortSrt": str(short_srt_path),

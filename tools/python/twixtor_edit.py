@@ -154,6 +154,111 @@ def analyze_clip(input_path: Path, start_sec: float = 0.0, sample_frames: int = 
     }
 
 
+def ease_in_quart(t: float) -> float:
+    x = clamp(t)
+    return x * x * x * x
+
+
+def ease_out_quart(t: float) -> float:
+    x = 1.0 - clamp(t)
+    return 1.0 - x * x * x * x
+
+
+def dedupe_frames(frames: list[Any], thresh: float = 0.35) -> tuple[list[Any], list[int]]:
+    """Strip near-identical frozen frames before optical flow while preserving temporal index mapping."""
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    if len(frames) <= 2 or thresh <= 0.0:
+        return list(frames), list(range(len(frames)))
+
+    unique: list[Any] = [frames[0]]
+    keep_positions: list[int] = [0]
+    prev_small = cv2.resize(cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    for i in range(1, len(frames)):
+        cur_small = cv2.resize(cv2.cvtColor(frames[i], cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+        mad = float(np.mean(np.abs(cur_small - prev_small)))
+        if mad >= thresh:
+            unique.append(frames[i])
+            keep_positions.append(i)
+            prev_small = cur_small
+
+    if len(unique) == 1:
+        unique.append(frames[-1])
+        keep_positions.append(len(frames) - 1)
+
+    src_idx = np.arange(len(frames), dtype=np.float64)
+    mapped = np.interp(src_idx, np.asarray(keep_positions, dtype=np.float64), np.arange(len(unique), dtype=np.float64))
+    return unique, [int(round(v)) for v in mapped]
+
+
+# Directional vector metadata for static seam verification (HyperFrames motion-doctrine).
+SEAM_VECTORS: dict[str, tuple[str, int, int]] = {
+    "whip_left": ("x", -1, 0),
+    "cut_the_curve_left": ("x", -1, 0),
+    "whip_right": ("x", 1, 0),
+    "cut_the_curve_right": ("x", 1, 0),
+    "whip_up": ("y", -1, 0),
+    "cut_the_curve_up": ("y", -1, 0),
+    "cut_the_curve_down": ("y", 1, 0),
+    "zoom_through": ("z", 0, 1),
+    "smooth_zoom_cross": ("z", 0, 1),
+    "inverse_zoom_through": ("z", 0, -1),
+}
+
+
+def validate_vector_ledger(shots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validate transition direction continuity and Z-sign discipline across a shot timeline."""
+    ledger: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    prev_vec: tuple[str, int, int] | None = None
+    prev_trans: str | None = None
+
+    for idx in range(1, len(shots)):
+        sh = shots[idx]
+        ttype = str(sh.get("trans", "none") or "none")
+        motivated = bool(sh.get("chapterBreak") or sh.get("cause"))
+        vec = SEAM_VECTORS.get(ttype)
+        row: dict[str, Any] = {
+            "seamIndex": idx,
+            "cutSec": round(float(sh.get("s", 0.0)), 4),
+            "tag": sh.get("tag", f"shot_{idx}"),
+            "trans": ttype,
+            "axis": vec[0] if vec else "none",
+            "dir": vec[1] if vec else 0,
+            "zSign": vec[2] if vec else 0,
+            "motivated": motivated,
+        }
+        ledger.append(row)
+
+        if vec is not None and prev_vec is not None and not motivated:
+            axis, direction, z_sign = vec
+            p_axis, p_dir, p_z = prev_vec
+            if axis in ("x", "y") and axis == p_axis and direction == -p_dir:
+                warnings.append(
+                    f"Seam #{idx} ({row['tag']} @ {row['cutSec']}s): ping-pong flip {prev_trans} -> {ttype} without chapterBreak/cause."
+                )
+            elif axis == "z" and p_axis == "z" and z_sign != 0 and p_z != 0 and z_sign == -p_z:
+                warnings.append(
+                    f"Seam #{idx} ({row['tag']} @ {row['cutSec']}s): Z-sign flip {prev_trans} -> {ttype} without chapterBreak/cause."
+                )
+
+        if ttype not in ("none", "smooth_zoom_cross", "cut_the_curve_left", "cut_the_curve_right", "cut_the_curve_up", "cut_the_curve_down"):
+            if prev_trans == ttype and not motivated:
+                warnings.append(
+                    f"Seam #{idx} ({row['tag']} @ {row['cutSec']}s): repeated accent transition '{ttype}' back-to-back."
+                )
+
+        if vec is not None:
+            prev_vec = vec
+        elif motivated:
+            prev_vec = None
+        prev_trans = ttype
+
+    return {"ok": len(warnings) == 0, "seamCount": len(ledger), "warningCount": len(warnings), "warnings": warnings, "ledger": ledger}
+
+
 def trans_duration(ttype: str) -> float:
     return {
         "whip_soft": 0.34,
@@ -163,6 +268,12 @@ def trans_duration(ttype: str) -> float:
         "whip_up": 0.26,
         "zoom_glitch": 0.26,
         "smooth_zoom_cross": 0.26,
+        "cut_the_curve_left": 0.34,
+        "cut_the_curve_right": 0.34,
+        "cut_the_curve_up": 0.34,
+        "cut_the_curve_down": 0.34,
+        "zoom_through": 0.36,
+        "inverse_zoom_through": 0.40,
     }.get(ttype, 0.0)
 
 
@@ -181,6 +292,59 @@ def apply_transition(frame_a: Any, frame_b: Any, ttype: str, p: float, seed: int
 
     h, w = frame_a.shape[:2]
     p = clamp(p)
+
+    # HyperFrames cut-the-curve: ~12% partial travel, mirrored power4.in/out, opaque #000 ground (no white flash).
+    if ttype in ("cut_the_curve_left", "cut_the_curve_right", "cut_the_curve_up", "cut_the_curve_down"):
+        horiz = ttype in ("cut_the_curve_left", "cut_the_curve_right")
+        sign = -1.0 if ttype in ("cut_the_curve_left", "cut_the_curve_up") else 1.0
+        travel = (w if horiz else h) * 0.12
+        stage = np.zeros_like(frame_a)
+        if p < 0.5:
+            q = p * 2.0
+            disp = sign * travel * ease_in_quart(q)
+            opacity = max(0.0, 1.0 - 0.85 * q)
+            blur_px = int(round(18.0 * q))
+            src = frame_a
+        else:
+            q = (p - 0.5) * 2.0
+            disp = -sign * travel * (1.0 - ease_out_quart(q))
+            opacity = 0.15 + 0.85 * ease_out_expo(q)
+            blur_px = int(round(18.0 * (1.0 - ease_out_expo(q))))
+            src = frame_b
+        m = np.float32([[1.0, 0.0, disp if horiz else 0.0], [0.0, 1.0, 0.0 if horiz else disp]])
+        warped = cv2.warpAffine(src, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        out = cv2.addWeighted(warped, opacity, stage, 1.0 - opacity, 0)
+        k = max(1, blur_px | 1)
+        if k > 1:
+            out = cv2.blur(out, (k, 1) if horiz else (1, k))
+        return out
+
+    # HyperFrames Z-axis velocity-matched cuts preserving d(scale)/dt sign on both sides over #000 ground.
+    if ttype in ("zoom_through", "inverse_zoom_through"):
+        push = ttype == "zoom_through"
+        stage = np.zeros_like(frame_a)
+        if p < 0.5:
+            q = p * 2.0
+            e = q * q * q
+            scale = (1.0 + 0.20 * e) if push else (1.0 - 0.20 * e)
+            opacity = max(0.15, 1.0 - 0.85 * q)
+            blur_px = int(round(18.0 * q))
+            src = frame_a
+        else:
+            q = (p - 0.5) * 2.0
+            e = ease_out_expo(q)
+            scale = (0.75 + 0.25 * e) if push else (1.25 - 0.25 * e)
+            opacity = 0.15 + 0.85 * e
+            blur_px = int(round(18.0 * (1.0 - e)))
+            src = frame_b
+        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, scale)
+        warped = cv2.warpAffine(src, mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        out = cv2.addWeighted(warped, opacity, stage, 1.0 - opacity, 0)
+        k = max(1, blur_px | 1)
+        if k > 1:
+            out = cv2.GaussianBlur(out, (k, k), 0)
+        return out
+
     if ttype == "smooth_zoom_cross":
         e = 0.5 - 0.5 * math.cos(p * math.pi)
         ma = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, 1.0 + 0.09 * e)
@@ -273,7 +437,24 @@ def build_clean_lut() -> Any:
     return np.dstack([np.round(b * 255.0).astype(np.uint8), np.round(gr * 255.0).astype(np.uint8), np.round(r * 255.0).astype(np.uint8)])
 
 
-def apply_crisp_cc(img_bgr: Any, lut_bgr: Any, soft_cc: bool = False) -> Any:
+def apply_halation(img_bgr: Any, thresh: int = 202, amount: float = 0.14) -> Any:
+    """Apply subtle warm-gold 35mm highlight bloom above luminance threshold."""
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    if amount <= 0.0:
+        return img_bgr
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    mask = np.clip((gray.astype(np.float32) - float(thresh)) / max(1.0, 255.0 - float(thresh)), 0.0, 1.0)
+    hi = img_bgr.astype(np.float32) * mask[:, :, None]
+    glow = cv2.GaussianBlur(hi, (0, 0), 14.0)
+    glow[:, :, 0] *= 0.68
+    glow[:, :, 1] *= 0.90
+    glow[:, :, 2] *= 1.18
+    return np.clip(img_bgr.astype(np.float32) + glow * float(amount), 0.0, 255.0).astype(np.uint8)
+
+
+def apply_crisp_cc(img_bgr: Any, lut_bgr: Any, soft_cc: bool = False, halation_amount: float = 0.0, halation_thresh: int = 202) -> Any:
     import cv2  # type: ignore
 
     b_fine = cv2.GaussianBlur(img_bgr, (0, 0), 0.75)
@@ -282,13 +463,14 @@ def apply_crisp_cc(img_bgr: Any, lut_bgr: Any, soft_cc: bool = False) -> Any:
         sharp = cv2.addWeighted(img_bgr, 1.95, b_fine, -0.80, 0)
         sharp = cv2.addWeighted(sharp, 1.0, b_mid, -0.15, 0)
     else:
-        sharp = cv2.addWeighted(img_bgr, 2.68, b_fine, -1.35, 0)
-        sharp = cv2.addWeighted(sharp, 1.0, b_mid, -0.33, 0)
+        sharp = cv2.addWeighted(img_bgr, 2.45, b_fine, -1.18, 0)
+        sharp = cv2.addWeighted(sharp, 1.0, b_mid, -0.27, 0)
     out = cv2.LUT(sharp, lut_bgr)
     ycrcb = cv2.cvtColor(out, cv2.COLOR_BGR2YCrCb)
     ycrcb[:, :, 1] = cv2.convertScaleAbs(ycrcb[:, :, 1], alpha=0.97, beta=3.8)
     ycrcb[:, :, 2] = cv2.convertScaleAbs(ycrcb[:, :, 2], alpha=0.95, beta=6.4)
-    return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+    graded = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+    return apply_halation(graded, thresh=halation_thresh, amount=halation_amount) if halation_amount > 0.0 else graded
 
 
 def build_odd_mosaic(tile_frames: list[Any], out_w: int, out_h: int, grid: int = 5) -> Any:
@@ -585,6 +767,12 @@ def render_from_plan(
         bl = cv2.addWeighted(w0, 1.0 - frac, w1, frac, 0)
         return cv2.addWeighted(bl, 1.32, cv2.GaussianBlur(bl, (0, 0), 0.7), -0.32, 0)
 
+    dedupe_thresh = float(plan.get("dedupeThresh", 0.35))
+    halation_amount = float(plan.get("halationAmount", 0.0))
+    halation_thresh = int(plan.get("halationThresh", 202))
+    frames_raw_total = 0
+    frames_unique_total = 0
+
     loaded: list[list[Any]] = []
     for sh in shots:
         vp = _resolve_media(str(sh["src"]), base_dir)
@@ -625,26 +813,32 @@ def render_from_plan(
             loaded.append([raw[min(len(raw) - 1, int(round(p)))] for p in pos])
             continue
 
+        shot_thresh = float(sh.get("dedupeThresh", dedupe_thresh))
+        unique_raw, raw_to_unique = dedupe_frames(raw, thresh=shot_thresh)
+        frames_raw_total += len(raw)
+        frames_unique_total += len(unique_raw)
         vel_base = scale_velocity_for_fps(
             twixtor_velocity_curve(base_n, float(sh.get("min_vel", 0.42)), float(sh.get("max_vel", 1.00))),
             src_fps,
             float(out_fps),
         )
         vel = np.concatenate([vel_base, np.full(pad_n, float(vel_base[-1]), dtype=np.float64)])
-        pos = np.clip(np.concatenate([[0.0], np.cumsum(vel[:-1])]), 0.0, len(raw) - 1.001)
+        raw_pos = np.clip(np.concatenate([[0.0], np.cumsum(vel[:-1])]), 0.0, len(raw) - 1.001)
+        pos = np.interp(raw_pos, np.arange(len(raw), dtype=np.float64), np.asarray(raw_to_unique, dtype=np.float64))
+        pos = np.clip(pos, 0.0, len(unique_raw) - 1.001)
         need_pairs = sorted({int(math.floor(p)) for p in pos if 0.22 <= (p - math.floor(p)) <= 0.78})
         grays: dict[int, Any] = {}
         flows: dict[int, tuple[Any, Any]] = {}
         for k in need_pairs:
-            if k + 1 >= len(raw):
+            if k + 1 >= len(unique_raw):
                 continue
-            grays.setdefault(k, cv2.cvtColor(raw[k], cv2.COLOR_BGR2GRAY))
-            grays.setdefault(k + 1, cv2.cvtColor(raw[k + 1], cv2.COLOR_BGR2GRAY))
+            grays.setdefault(k, cv2.cvtColor(unique_raw[k], cv2.COLOR_BGR2GRAY))
+            grays.setdefault(k + 1, cv2.cvtColor(unique_raw[k + 1], cv2.COLOR_BGR2GRAY))
             flows[k] = (dis.calc(grays[k], grays[k + 1], None), dis.calc(grays[k + 1], grays[k], None))
         out_f = [
-            interp_flow(raw[int(math.floor(p))], raw[int(math.floor(p)) + 1], flows[int(math.floor(p))][0], flows[int(math.floor(p))][1], float(p - math.floor(p)))
-            if (int(math.floor(p)) in flows and int(math.floor(p)) + 1 < len(raw))
-            else raw[min(len(raw) - 1, int(round(p)))]
+            interp_flow(unique_raw[int(math.floor(p))], unique_raw[int(math.floor(p)) + 1], flows[int(math.floor(p))][0], flows[int(math.floor(p))][1], float(p - math.floor(p)))
+            if (int(math.floor(p)) in flows and int(math.floor(p)) + 1 < len(unique_raw))
+            else unique_raw[min(len(unique_raw) - 1, int(round(p)))]
             for p in pos
         ]
         loaded.append(out_f)
@@ -698,7 +892,7 @@ def render_from_plan(
         m[0, 2] += (out_w * 0.5 - scx) + pan_x
         m[1, 2] += (out_h * 0.5 - scy) + pan_y
         warped = cv2.warpAffine(src, m, (out_w, out_h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
-        out_frm = apply_crisp_cc(warped, lut, soft_cc=False)
+        out_frm = apply_crisp_cc(warped, lut, soft_cc=False, halation_amount=halation_amount, halation_thresh=halation_thresh)
         if sh.get("flash") and (t - float(sh["s"])) < 0.08:
             fa = (1.0 - (t - float(sh["s"])) / 0.08) * 0.28
             out_frm = cv2.addWeighted(out_frm, 1.0 - fa, np.full_like(out_frm, 255), fa, 0)
@@ -826,6 +1020,10 @@ def render_from_plan(
         "durationSec": round(total_dur, 3),
         "shotCount": len(shots),
         "framesEncoded": total_frames,
+        "framesRaw": frames_raw_total,
+        "framesUnique": frames_unique_total,
+        "framesRemoved": max(0, frames_raw_total - frames_unique_total),
+        "seamCheck": validate_vector_ledger(shots),
     }
 
 
@@ -843,6 +1041,10 @@ def main() -> None:
     p_an.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
     p_an.add_argument("--frames", type=int, default=30, help="Frames to sample (default: 30)")
 
+    p_cs = sub.add_parser("check-seams", help="Validate directional flow and Z-sign discipline across a montage plan")
+    p_cs.add_argument("--plan", required=True, help="Path to montage JSON plan")
+    p_cs.add_argument("--strict", action="store_true", help="Exit non-zero if any seam warnings are detected")
+
     p_ren = sub.add_parser("render", help="Render a montage timeline from a JSON plan")
     p_ren.add_argument("--plan", required=True, help="Path to montage JSON plan")
     p_ren.add_argument("--out", required=True, help="Output MP4 path")
@@ -853,6 +1055,17 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "backends":
         print(json.dumps(detect_ai_backends(), indent=2))
+        return
+
+    if args.command == "check-seams":
+        plan_path = Path(args.plan).resolve()
+        if not plan_path.is_file():
+            fail(f"Plan JSON not found: {plan_path}")
+        plan = _load_plan(plan_path)
+        report = validate_vector_ledger(plan.get("shots") or [])
+        print(json.dumps(report, indent=2))
+        if args.strict and not report["ok"]:
+            sys.exit(1)
         return
 
     if args.command == "analyze-clip":

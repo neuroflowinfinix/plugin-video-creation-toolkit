@@ -510,3 +510,166 @@ print(json.dumps({"ok": True}))
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("lossless_cut.py, sfx_master.py, twixtor_edit.py seam/dedupe/halation, and whisper_cut.py caption roles", () => {
+  const pyBin = findPython3();
+  assert.ok(pyBin, "Python >= 3.9 is required");
+  const losslessCutPy = path.join(PY_TOOLS_DIR, "lossless_cut.py");
+  const sfxMasterPy = path.join(PY_TOOLS_DIR, "sfx_master.py");
+  const twixtorEditPy = path.join(PY_TOOLS_DIR, "twixtor_edit.py");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vct-studio-upgrade-"));
+
+  try {
+    // 1. Pure unit tests for twixtor_edit (dedupe, cut-the-curve, zoom-through, halation, vector ledger),
+    //    lossless_cut (timecode/segment/snap), and whisper_cut (speaker turns + drop/rail/embed roles).
+    const unitScript = `
+import json, sys
+import numpy as np
+sys.path.insert(0, r"${PY_TOOLS_DIR}")
+import lossless_cut as lc
+import twixtor_edit as te
+import whisper_cut as wc
+
+# lossless_cut helpers
+assert lc.parse_timecode("01:02.5") == 62.5
+assert lc.parse_timecode("00:00:10") == 10.0
+segs = lc.parse_segments_spec("0:01-0:04, 0:06-0:09")
+assert len(segs) == 2 and segs[0]["start"] == 1.0 and segs[1]["end"] == 9.0
+assert lc.snap_range_to_keyframes(1.3, 4.2, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 6.0) == (1.0, 5.0)
+
+# whisper_cut speaker turns + HyperFrames drop/rail/embed roles
+words = [
+    {"word": "um", "startSec": 0.0, "endSec": 0.2, "speaker": "SPEAKER_00"},
+    {"word": "HOLD!", "startSec": 0.3, "endSec": 0.6, "speaker": "SPEAKER_00"},
+    {"word": "FAST!", "startSec": 0.7, "endSec": 1.0, "speaker": "SPEAKER_00"},
+    {"word": "hello", "startSec": 1.8, "endSec": 2.0, "speaker": "SPEAKER_01"},
+    {"word": "YES!", "startSec": 2.5, "endSec": 2.8, "speaker": "SPEAKER_01"},
+]
+roles = wc.classify_caption_roles(words, min_embed_gap_sec=1.6)
+assert [w["captionRole"] for w in roles] == ["drop", "embed", "rail", "rail", "embed"], roles
+turns = wc.build_speaker_turns(words, max_gap_sec=0.65)
+assert len(turns) == 2 and turns[0]["speaker"] == "SPEAKER_00" and turns[1]["speaker"] == "SPEAKER_01", turns
+
+# twixtor_edit dedupe_frames removes repeated frozen frames while mapping indices
+f0 = np.zeros((72, 128, 3), dtype=np.uint8)
+f1 = np.full((72, 128, 3), 80, dtype=np.uint8)
+f2 = np.full((72, 128, 3), 160, dtype=np.uint8)
+uniq, mapping = te.dedupe_frames([f0, f0.copy(), f1, f1.copy(), f1.copy(), f2], thresh=0.35)
+assert len(uniq) == 3 and len(mapping) == 6 and mapping[0] == 0 and mapping[-1] == 2, (len(uniq), mapping)
+
+# twixtor_edit HyperFrames transitions + halation
+a = np.full((90, 160, 3), 60, dtype=np.uint8)
+b = np.full((90, 160, 3), 190, dtype=np.uint8)
+for tt in ("cut_the_curve_left", "cut_the_curve_right", "cut_the_curve_up", "cut_the_curve_down", "zoom_through", "inverse_zoom_through"):
+    assert te.trans_duration(tt) > 0.3
+    mid_out = te.apply_transition(a, b, tt, 0.25)
+    mid_in = te.apply_transition(a, b, tt, 0.75)
+    assert mid_out.shape == a.shape and mid_in.shape == b.shape
+bright = np.full((64, 64, 3), 240, dtype=np.uint8)
+hal = te.apply_halation(bright, thresh=200, amount=0.14)
+assert hal.shape == bright.shape and float(hal.mean()) >= float(bright.mean())
+
+# twixtor_edit vector ledger catches ping-pong & Z-sign flips
+bad_pingpong = te.validate_vector_ledger([
+    {"s": 0.0, "e": 1.0, "trans": "none", "tag": "a"},
+    {"s": 1.0, "e": 2.0, "trans": "cut_the_curve_left", "tag": "b"},
+    {"s": 2.0, "e": 3.0, "trans": "cut_the_curve_right", "tag": "c"},
+])
+assert not bad_pingpong["ok"] and bad_pingpong["warningCount"] == 1, bad_pingpong
+
+bad_z = te.validate_vector_ledger([
+    {"s": 0.0, "e": 1.0, "trans": "none", "tag": "a"},
+    {"s": 1.0, "e": 2.0, "trans": "zoom_through", "tag": "b"},
+    {"s": 2.0, "e": 3.0, "trans": "inverse_zoom_through", "tag": "c"},
+])
+assert not bad_z["ok"] and bad_z["warningCount"] == 1, bad_z
+
+ok_flow = te.validate_vector_ledger([
+    {"s": 0.0, "e": 1.0, "trans": "none", "tag": "a"},
+    {"s": 1.0, "e": 2.0, "trans": "cut_the_curve_left", "tag": "b"},
+    {"s": 2.0, "e": 3.0, "trans": "cut_the_curve_left", "tag": "c"},
+    {"s": 3.0, "e": 4.0, "trans": "inverse_zoom_through", "tag": "d", "chapterBreak": True},
+])
+assert ok_flow["ok"] and ok_flow["warningCount"] == 0, ok_flow
+print(json.dumps({"ok": True}))
+`;
+    const unitRes = runPython(pyBin, ["-c", unitScript]);
+    assert.equal(unitRes.status, 0, unitRes.stderr);
+    assert.equal(JSON.parse(unitRes.stdout.trim()).ok, true);
+
+    // 2. CLI check-seams --strict exit behavior
+    const badPlan = path.join(tmpRoot, "bad_plan.json");
+    const goodPlan = path.join(tmpRoot, "good_plan.json");
+    fs.writeFileSync(badPlan, JSON.stringify({ shots: [
+      { s: 0, e: 1, trans: "none", tag: "s0" },
+      { s: 1, e: 2, trans: "whip_left", tag: "s1" },
+      { s: 2, e: 3, trans: "whip_right", tag: "s2" }
+    ] }));
+    fs.writeFileSync(goodPlan, JSON.stringify({ shots: [
+      { s: 0, e: 1, trans: "none", tag: "s0" },
+      { s: 1, e: 2, trans: "cut_the_curve_left", tag: "s1" },
+      { s: 2, e: 3, trans: "cut_the_curve_left", tag: "s2" }
+    ] }));
+    assert.equal(runPython(pyBin, [twixtorEditPy, "check-seams", "--plan", badPlan, "--strict"]).status, 1);
+    assert.equal(runPython(pyBin, [twixtorEditPy, "check-seams", "--plan", goodPlan, "--strict"]).status, 0);
+
+    // 3. Real FFmpeg integration tests for lossless_cut.py and sfx_master.py when ffmpeg is available.
+    const ffCheck = spawnSync("ffmpeg", ["-version"], { encoding: "utf8" });
+    if (ffCheck.status === 0) {
+      const srcMp4 = path.join(tmpRoot, "synth.mp4");
+      const gen = spawnSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+        "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest", srcMp4
+      ], { encoding: "utf8" });
+      assert.equal(gen.status, 0, gen.stderr);
+
+      const kfRes = runPython(pyBin, [losslessCutPy, "keyframes", "--input", srcMp4]);
+      assert.equal(kfRes.status, 0, kfRes.stderr);
+      const kfJson = JSON.parse(kfRes.stdout);
+      assert.equal(kfJson.ok, true);
+      assert.ok(kfJson.keyframeCount >= 4, `expected >=4 keyframes, got ${kfJson.keyframeCount}`);
+
+      const cutDir = path.join(tmpRoot, "cuts");
+      const mergedMp4 = path.join(tmpRoot, "merged.mp4");
+      const cutRes = runPython(pyBin, [
+        losslessCutPy, "cut", "--input", srcMp4,
+        "--segments", "0:00-0:02,0:03-0:05",
+        "--snap-keyframes", "--out-dir", cutDir, "--merge", mergedMp4
+      ]);
+      assert.equal(cutRes.status, 0, cutRes.stderr);
+      const cutJson = JSON.parse(cutRes.stdout);
+      assert.equal(cutJson.ok, true);
+      assert.equal(cutJson.segmentCount, 2);
+      assert.ok(fs.existsSync(mergedMp4) && fs.statSync(mergedMp4).size > 0);
+
+      const musicWav = path.join(tmpRoot, "bed.wav");
+      const genAud = spawnSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "sine=frequency=220:duration=6:sample_rate=48000",
+        "-af", "volume=-14dB", "-ac", "2", "-c:a", "pcm_s16le", musicWav
+      ], { encoding: "utf8" });
+      assert.equal(genAud.status, 0, genAud.stderr);
+
+      const masteredWav = path.join(tmpRoot, "mastered.wav");
+      const sfxRes = runPython(pyBin, [
+        sfxMasterPy, "mix", "--input", musicWav, "--out", masteredWav,
+        "--drop", "2.0", "--transitions", "2.8,3.6", "--finale", "4.2",
+        "--fade-out", "1.0", "--sfx-tail-guard", "1.0"
+      ]);
+      assert.equal(sfxRes.status, 0, sfxRes.stderr);
+      const sfxJson = JSON.parse(sfxRes.stdout);
+      assert.equal(sfxJson.ok, true);
+      assert.equal(sfxJson.events.drop, true);
+      assert.equal(sfxJson.events.whooshes, 2);
+      assert.equal(sfxJson.events.finale, true);
+      assert.ok(typeof sfxJson.integratedLufs === "number");
+      assert.ok(sfxJson.truePeakDbfs <= -1.0, `peak exceeded -1.0 dBFS: ${sfxJson.truePeakDbfs}`);
+      assert.ok(fs.existsSync(masteredWav) && fs.statSync(masteredWav).size > 0);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

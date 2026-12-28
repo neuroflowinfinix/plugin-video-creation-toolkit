@@ -27,11 +27,13 @@ Convert raw talking-head or voiceover recordings into clean, retake-free rough c
    - Leave `language` empty for automatic detection or pass an ISO code (`en`, `es`, `ja`, `hi`, `ur`, etc.).
    - Use `small`, `medium`, or `turbo` for noisy audio or multilingual code-switching.
    - Review the compact summary and inspect artifacts under `.vct/transcripts/<slug>/`:
-     - `words.json` — Word-level start/end timestamps.
+     - `words.json` — Word-level start/end timestamps tagged with HyperFrames overlay `captionRole` (`drop`, `rail`, or scarce spaced `embed`).
+     - `speakers.json` — Speaker-turn intervals (populated when running `whisper_cut.py --backend whisperx --diarize` with your Hugging Face token env var).
      - `cuts.json` — Keep/drop segments with reasons (`silence`, `filler`, `retake`) plus edge padding (`--cut-pad-ms`, default `25ms`).
      - `transcript.srt` — Time-aligned full-phrase subtitles.
      - `captions_short.srt` — Punchy 2-word uppercase vertical captions (`--short-caption-words`).
      - `filter_complex.txt` — Ready-to-execute FFmpeg trim/concat graph with `30ms` anti-pop audio micro-fades (`--audio-fade-ms`) baked into every cut.
+   - Keep full-frame vertical layouts centered at `y = H / 2`; composite captions as an overlay instead of shifting speakers upward to leave an empty bottom band.
 
 3. **Review Cut Decisions Visually Before Rendering:**
    - Read only the relevant slices of `cuts.json` to confirm no intentional dramatic pauses or key phrases were marked for removal.

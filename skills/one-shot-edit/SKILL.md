@@ -17,21 +17,23 @@ python tools/python/scene_smart.py download-models   # optional 228 KB MIT YuNet
 - Uses pure local open-source tools (FFmpeg, OpenCV, NumPy, Pillow, librosa).
 - Automatically leverages `rife-ncnn-vulkan`, `realesrgan-ncnn-vulkan`, `rembg`, `scenedetect`, or `faster-whisper` when present, with deterministic OpenCV fallbacks otherwise.
 
-## 2. Auto-Audit Footage & Audio Before Writing a Single Frame
+## 2. Trim Raw Footage Losslessly (`lossless_cut.py`) & Auto-Audit Before Writing a Single Frame
 
-1. **Detect song BPM, kicks, energy arc & major drop (`beat_sync.py`):**
+1. **Trim giant raw sources losslessly (`lossless_cut.py`):**
+   - Extract scenes from long high-bitrate recordings without re-encoding: `python tools/python/lossless_cut.py cut --input raw.mp4 --segments "0:04-0:18" --snap-keyframes --out-dir clips/` (or `--smart-cut` only for frame-exact boundaries).
+2. **Detect song BPM, kicks, energy arc & major drop (`beat_sync.py`):**
    - Inspect `primaryDropSec`, `dropCandidatesSec`, `kickTimesSec`, `beatsSec`, and `energyCurve`.
    - Land the Act 1 → Act 2 transition squarely on `primaryDropSec` so the beat launches the montage.
-2. **Segment clean shots (`scene_smart.py detect-scenes`):**
+3. **Segment clean shots (`scene_smart.py detect-scenes`):**
    - Guarantees every montage window stays strictly inside a single camera cut (`ss .. se_max`), excluding credit cards and abrupt mid-clip cuts.
-3. **Audit fake high-FPS duplicates & watermarks (`twixtor_edit.py analyze-clip` + `scene_smart.py detect-watermarks`):**
-   - Reject repeated-frame pack clips (`likelyFakeHighFps: true`) whenever a cleaner native source is available.
+4. **Audit fake high-FPS duplicates & watermarks (`twixtor_edit.py analyze-clip` + `scene_smart.py detect-watermarks`):**
+   - Reject repeated-frame pack clips (`likelyFakeHighFps: true`) whenever a cleaner native source exists; `twixtor_edit.py render` also deduplicates frozen frames automatically before `DISOpticalFlow`.
    - Apply `safeCropRect` / `activeRows` to strip letterbox bars and static corner logos automatically.
-4. **Score faces, frontalness & multi-speaker boxes (`scene_smart.py analyze-faces`):**
+5. **Score faces, frontalness & multi-speaker boxes (`scene_smart.py analyze-faces`):**
    - Uses YuNet 5-landmark symmetry (`avgFrontalScore`) to reject back-of-head, profile-only, dark, or hazy shots automatically.
    - Uses `safeCropRect` union framing on interviews/two-shots so co-stars are never clipped on the side edges.
 
-## 3. Generate & Visually Inspect the Plan in One Gate
+## 3. Generate, Verify Seams & Visually Inspect the Plan in One Gate
 
 ```bash
 python tools/python/scene_smart.py auto-plan \
@@ -40,10 +42,11 @@ python tools/python/scene_smart.py auto-plan \
   --count 18 --width 1080 --height 1920 --fps 60 \
   --out-plan .vct/edit/plan.json \
   --out-sheet .vct/edit/candidates_sheet.png
+python tools/python/twixtor_edit.py check-seams --plan .vct/edit/plan.json
 ```
 
 - **Mandatory single visual gate:** open `candidates_sheet.png` once to verify every single selected face is sharp, uncropped, logo-free, and right-side-up BEFORE encoding.
-- For dialogue cuts, run `whisper_cut.py` (30ms anti-pop fades, filler detection, 2-word uppercase `captions_short.srt`) and check ambiguous edges with `timeline_view.py`.
+- For dialogue cuts, run `whisper_cut.py` (automatically selects `whisperx` for Wav2Vec2 word alignment and optional `--diarize` speaker turns in `speakers.json`, else `faster-whisper`, with 30ms anti-pop fades, filler trimming, `drop`/`rail`/`embed` caption roles, and 2-word uppercase `captions_short.srt`). Check ambiguous edges with `timeline_view.py`.
 
 ## 4. Director Craft Defaults (Apply Automatically)
 
@@ -53,10 +56,10 @@ python tools/python/scene_smart.py auto-plan \
 | Reels / Shorts / TikTok | 2–3 s (beat hook every 5–7 s) | `-14` to `-12 LUFS`, `<= -1 dBTP` |
 | Beat-drop velocity montage | 0.45–0.75 s equal-beat windows | `-12` to `-11 LUFS`, `<= -1 dBTP`, smooth `1.2–1.8 s` tail fade |
 
-- Place SFX transients `2–4` frames *before* the visual cut they accentuate.
-- Never speed up montage clips (`<= 1.00×` true source-FPS velocity scaling).
-- Never repeat consecutive transition types; use eased `0.26–0.34 s` cross-blended transitions and C1 spline `cameraPath` tracking.
-- Swap punch captions to **standalone** text (zero stale lines left above or below the punch phrase).
+- **Master audio with procedural SFX (`sfx_master.py mix`):** layer a drop riser + sub-bass slam, `45ms` pre-rolled silk whooshes (`2–4` frames *before* each visual cut), and optional finale bloom with `alimiter:level=disabled` verified by `ebur128`.
+- **Follow seam vector physics:** avoid ping-pong flips (`LEFT → RIGHT`) or Z-sign inversions (`push → pull`) unless motivated by a `chapterBreak` or `cause`; use `cut_the_curve_*`, `zoom_through`, or `inverse_zoom_through` over opaque `#000` stage ground.
+- **Follow the overlay caption law:** center compositions on the true vertical center (`y = H / 2`), keep verbatim captions on the `rail`, and reserve `embed` climax text for scarce spaced peaks (standalone, zero stale surrounding lines).
+- Never speed up montage clips (`<= 1.00×` true source-FPS velocity scaling) and optionally enable subtle 35mm highlight bloom (`halationAmount: 0.12–0.16`).
 - Omit unrequested floating particles/dew drops, blurred sidebars, and channel watermarks.
 - Keep finale reveals held cleanly (`1.2–1.8 s`) with an eased fade-to-black synced to the audio tail fade.
 
