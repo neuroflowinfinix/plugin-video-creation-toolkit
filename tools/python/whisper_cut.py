@@ -257,6 +257,55 @@ def detect_silence_cuts(
     return cuts
 
 
+DEFAULT_FILLER_TOKENS = frozenset({"um", "umm", "uh", "uhh", "er", "err", "ah", "hmm", "hm"})
+
+
+def detect_filler_cuts(
+    words: list[dict[str, Any]],
+    filler_tokens: frozenset[str] = DEFAULT_FILLER_TOKENS,
+) -> list[dict[str, Any]]:
+    cuts: list[dict[str, Any]] = []
+    for w in words:
+        raw = str(w.get("word") or "").strip()
+        tok = _clean_token(raw)
+        if not tok or tok not in filler_tokens:
+            continue
+        start = round(float(w["startSec"]), 3)
+        end = round(float(w["endSec"]), 3)
+        if end > start:
+            cuts.append(
+                {
+                    "reason": "filler",
+                    "startSec": start,
+                    "endSec": end,
+                    "confidence": 0.88,
+                    "text": raw,
+                }
+            )
+    return cuts
+
+
+def apply_cut_padding(
+    cuts: list[dict[str, Any]],
+    total_duration: float,
+    pad_sec: float = 0.025,
+) -> list[dict[str, Any]]:
+    if pad_sec <= 0:
+        return [dict(c) for c in cuts]
+    padded: list[dict[str, Any]] = []
+    for c in cuts:
+        start = float(c["startSec"])
+        end = float(c["endSec"])
+        new_start = start if start <= 0.001 else start + pad_sec
+        new_end = end if end >= total_duration - 0.001 else end - pad_sec
+        if new_end > new_start + 0.01:
+            item = dict(c)
+            item["startSec"] = round(new_start, 3)
+            item["endSec"] = round(new_end, 3)
+            padded.append(item)
+    return padded
+
+
 def detect_retake_cuts(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
     chunks = build_utterance_chunks(words)
     cuts: list[dict[str, Any]] = []
@@ -298,6 +347,7 @@ def detect_retake_cuts(words: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def merge_cuts_and_compute_keeps(
     cuts: list[dict[str, Any]], total_duration: float
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    priority = {"silence": 0, "filler": 1, "retake": 2}
     sorted_cuts = sorted(cuts, key=lambda c: (c["startSec"], c["endSec"]))
     merged: list[dict[str, Any]] = []
     for c in sorted_cuts:
@@ -306,8 +356,8 @@ def merge_cuts_and_compute_keeps(
         if merged and c["startSec"] <= merged[-1]["endSec"] + 0.04:
             prev = merged[-1]
             prev["endSec"] = round(max(prev["endSec"], c["endSec"]), 3)
-            if prev["reason"] != c["reason"] and c["reason"] == "retake":
-                prev["reason"] = "retake"
+            if priority.get(c["reason"], 0) > priority.get(prev["reason"], 0):
+                prev["reason"] = c["reason"]
             if c["text"] and c["text"] not in prev["text"]:
                 prev["text"] = f"{prev['text']} {c['text']}".strip()
             prev["confidence"] = round(max(prev["confidence"], c["confidence"]), 3)
@@ -367,16 +417,53 @@ def build_srt(segments: list[dict[str, Any]]) -> str:
     return "\n".join(blocks)
 
 
-def build_filter_complex(keeps: list[dict[str, Any]], has_video: bool) -> str:
+def build_short_srt(
+    words: list[dict[str, Any]],
+    words_per_cue: int = 2,
+    uppercase: bool = True,
+) -> str:
+    clean_words = [w for w in words if str(w.get("word") or "").strip()]
+    if not clean_words or words_per_cue <= 0:
+        return ""
+    blocks: list[str] = []
+    cue_idx = 1
+    for i in range(0, len(clean_words), words_per_cue):
+        grp = clean_words[i : i + words_per_cue]
+        text = " ".join(str(w["word"]).strip() for w in grp).strip()
+        if uppercase:
+            text = text.upper()
+        if not text:
+            continue
+        start = float(grp[0]["startSec"])
+        end = max(start + 0.05, float(grp[-1]["endSec"]))
+        blocks.append(
+            f"{cue_idx}\n{format_srt_time(start)} --> {format_srt_time(end)}\n{text}\n"
+        )
+        cue_idx += 1
+    return "\n".join(blocks)
+
+
+def build_filter_complex(
+    keeps: list[dict[str, Any]],
+    has_video: bool,
+    audio_fade_ms: float = 30.0,
+) -> str:
     if not keeps:
         return "# No keep segments detected.\n"
     lines: list[str] = []
     concat_inputs: list[str] = []
+    fade_target_sec = max(0.0, float(audio_fade_ms) / 1000.0)
     for idx, seg in enumerate(keeps):
-        s, e = seg["startSec"], seg["endSec"]
+        s, e = float(seg["startSec"]), float(seg["endSec"])
+        seg_dur = max(0.0, e - s)
         if has_video:
             lines.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{idx}];")
-        lines.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[a{idx}];")
+        fade_chain = ""
+        if fade_target_sec > 0.0 and seg_dur > 0.01:
+            fade_sec = min(fade_target_sec, seg_dur / 3.0)
+            fade_out_st = max(0.0, seg_dur - fade_sec)
+            fade_chain = f",afade=t=in:st=0:d={fade_sec:.3f},afade=t=out:st={fade_out_st:.3f}:d={fade_sec:.3f}"
+        lines.append(f"[0:a]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{fade_chain}[a{idx}];")
         concat_inputs.append(f"[v{idx}][a{idx}]" if has_video else f"[a{idx}]")
 
     if has_video:
@@ -398,6 +485,10 @@ def main() -> None:
     parser.add_argument("--detect-silences", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--min-silence-ms", type=int, default=450)
     parser.add_argument("--detect-retakes", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--detect-fillers", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--cut-pad-ms", type=int, default=25, help="Leave N ms padding around kept speech edges (default: 25)")
+    parser.add_argument("--audio-fade-ms", type=int, default=30, help="Anti-pop audio micro-fade per keep segment (default: 30)")
+    parser.add_argument("--short-caption-words", type=int, default=2, help="Words per cue in captions_short.srt (default: 2)")
     parser.add_argument("--vad", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--initial-prompt", default="", help="Optional vocabulary/script prompt to improve technical alignment")
     parser.add_argument("--ffprobe-path", default="ffprobe")
@@ -412,6 +503,12 @@ def main() -> None:
         fail(f"Invalid --model '{args.model}'. Expected one of: {allowed}.")
     if args.min_silence_ms <= 0:
         fail("--min-silence-ms must be a positive integer.")
+    if args.cut_pad_ms < 0:
+        fail("--cut-pad-ms must be non-negative.")
+    if args.audio_fade_ms < 0:
+        fail("--audio-fade-ms must be non-negative.")
+    if args.short_caption_words <= 0:
+        fail("--short-caption-words must be a positive integer.")
 
     slug = slugify(input_path.stem)
     out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / ".vct" / "transcripts" / slug).resolve()
@@ -425,14 +522,18 @@ def main() -> None:
     raw_cuts: list[dict[str, Any]] = []
     if args.detect_silences:
         raw_cuts.extend(detect_silence_cuts(words, total_duration, args.min_silence_ms / 1000.0))
+    if args.detect_fillers:
+        raw_cuts.extend(detect_filler_cuts(words))
     if args.detect_retakes:
         raw_cuts.extend(detect_retake_cuts(words))
 
-    cuts, keeps = merge_cuts_and_compute_keeps(raw_cuts, total_duration)
+    padded_cuts = apply_cut_padding(raw_cuts, total_duration, args.cut_pad_ms / 1000.0)
+    cuts, keeps = merge_cuts_and_compute_keeps(padded_cuts, total_duration)
 
     words_json_path = out_dir / "words.json"
     cuts_json_path = out_dir / "cuts.json"
     srt_path = out_dir / "transcript.srt"
+    short_srt_path = out_dir / "captions_short.srt"
     filter_path = out_dir / "filter_complex.txt"
 
     words_json_path.write_text(
@@ -451,14 +552,17 @@ def main() -> None:
             {
                 "inputPath": str(input_path), "durationSec": total_duration,
                 "minSilenceMs": args.min_silence_ms, "detectSilences": args.detect_silences,
-                "detectRetakes": args.detect_retakes, "cuts": cuts, "keepSegments": keeps,
+                "detectFillers": args.detect_fillers, "detectRetakes": args.detect_retakes,
+                "cutPadMs": args.cut_pad_ms, "audioFadeMs": args.audio_fade_ms,
+                "cuts": cuts, "keepSegments": keeps,
             },
             indent=2, ensure_ascii=False,
         ) + "\n",
         encoding="utf-8",
     )
     srt_path.write_text(build_srt(segments), encoding="utf-8")
-    filter_path.write_text(build_filter_complex(keeps, has_video), encoding="utf-8")
+    short_srt_path.write_text(build_short_srt(words, words_per_cue=args.short_caption_words, uppercase=True), encoding="utf-8")
+    filter_path.write_text(build_filter_complex(keeps, has_video, audio_fade_ms=args.audio_fade_ms), encoding="utf-8")
 
     total_cut_sec = round(sum(c["durationSec"] for c in cuts), 3)
     kept_sec = round(sum(k["durationSec"] for k in keeps), 3)
@@ -476,6 +580,7 @@ def main() -> None:
         "segmentCount": len(segments),
         "cutCount": len(cuts),
         "silenceCutCount": sum(1 for c in cuts if c["reason"] == "silence"),
+        "fillerCutCount": sum(1 for c in cuts if c["reason"] == "filler"),
         "retakeCutCount": sum(1 for c in cuts if c["reason"] == "retake"),
         "totalCutSec": total_cut_sec,
         "keptSec": kept_sec,
@@ -485,6 +590,7 @@ def main() -> None:
             "wordsJson": str(words_json_path),
             "cutsJson": str(cuts_json_path),
             "transcriptSrt": str(srt_path),
+            "captionsShortSrt": str(short_srt_path),
             "filterComplexTxt": str(filter_path),
         },
     }

@@ -126,16 +126,35 @@ srt_ws = wc.build_srt([
 ])
 assert srt_ws == "1\\n00:00:00,250 --> 00:00:01,500\\nFirst line\\n\\n2\\n01:01:01,500 --> 01:01:03,000\\nHour mark\\n", srt_ws
 
-# 7. build_filter_complex (empty, has_video=True, has_video=False)
+# 7. build_filter_complex (empty, has_video=True, has_video=False, 30ms anti-pop afade)
 assert wc.build_filter_complex([], True) == "# No keep segments detected.\\n"
 fc_video = wc.build_filter_complex(keeps, has_video=True)
 assert "[0:v]trim=start=0.000:end=0.500,setpts=PTS-STARTPTS[v0];" in fc_video
-assert "[0:a]atrim=start=2.000:end=5.000,asetpts=PTS-STARTPTS[a1];" in fc_video
+assert "[0:a]atrim=start=2.000:end=5.000,asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.030,afade=t=out:st=2.970:d=0.030[a1];" in fc_video
 assert "[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]" in fc_video
 
 fc_audio = wc.build_filter_complex(keeps, has_video=False)
 assert "[0:v]" not in fc_audio
 assert "[a0][a1]concat=n=2:v=0:a=1[outa]" in fc_audio
+
+# 8. detect_filler_cuts, apply_cut_padding, and build_short_srt
+filler_words = [
+    {"word": "Um,", "startSec": 0.2, "endSec": 0.5},
+    {"word": "we", "startSec": 0.6, "endSec": 0.8},
+    {"word": "uh", "startSec": 0.9, "endSec": 1.1},
+    {"word": "ship", "startSec": 1.2, "endSec": 1.5},
+    {"word": "now", "startSec": 1.55, "endSec": 1.9},
+]
+fillers = wc.detect_filler_cuts(filler_words)
+assert [(f["reason"], f["startSec"], f["endSec"]) for f in fillers] == [
+    ("filler", 0.2, 0.5),
+    ("filler", 0.9, 1.1),
+], fillers
+padded = wc.apply_cut_padding([{"reason": "silence", "startSec": 0.0, "endSec": 0.5}, {"reason": "filler", "startSec": 1.0, "endSec": 1.2}], total_duration=3.0, pad_sec=0.025)
+assert padded[0]["startSec"] == 0.0 and padded[0]["endSec"] == 0.475, padded
+assert padded[1]["startSec"] == 1.025 and padded[1]["endSec"] == 1.175, padded
+short_srt = wc.build_short_srt(filler_words, words_per_cue=2, uppercase=True)
+assert "UM, WE" in short_srt and "UH SHIP" in short_srt and "NOW" in short_srt, short_srt
 print(json.dumps({"ok": True}))
 `;
 
@@ -373,6 +392,74 @@ test("yt_research.py - CLI negative paths (video 0/>3 URLs, channel days/max-ite
     ]);
     assert.notEqual(missingScriptFile.status, 0);
     assert.match(missingScriptFile.stderr, /Script file not found:/);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("color_grade.py, timeline_view.py, and twixtor_edit.py - unit & CLI negative-path checks", () => {
+  const pyBin = findPython3();
+  assert.ok(pyBin, "Python >= 3.9 is required to run Python media utility tests");
+
+  const colorGradePy = path.join(PY_TOOLS_DIR, "color_grade.py");
+  const timelineViewPy = path.join(PY_TOOLS_DIR, "timeline_view.py");
+  const twixtorEditPy = path.join(PY_TOOLS_DIR, "twixtor_edit.py");
+
+  const pyScript = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(PY_TOOLS_DIR)})
+import color_grade as cg
+import twixtor_edit as te
+
+# color_grade.py pure unit checks
+assert "crisp_clean" in cg.GRADE_PRESETS
+assert "unsharp" in cg.get_preset_filter("neutral_punch")
+flt, adj = cg.compute_auto_grade_from_stats(0.32, 0.14, 0.20, sharpen=True)
+assert flt.startswith("eq=contrast=") and "unsharp=" in flt, flt
+assert adj["brightness"] > 0 and adj["contrast"] > 1.0, adj
+try:
+    cg.get_preset_filter("nonexistent")
+    raise AssertionError("Expected KeyError")
+except KeyError:
+    pass
+
+# twixtor_edit.py pure unit checks (stdlib-compatible)
+assert te.detect_duplicate_frame_ratio([0.01, 0.02, 5.0, 0.0]) == 0.75
+assert te.detect_duplicate_frame_ratio([]) == 0.0
+assert te.scale_velocity_for_fps(1.0, 23.976, 60.0) < 0.41
+assert te.scale_velocity_for_fps(1.0, 60.0, 60.0) == 1.0
+assert te.trans_duration("whip_soft") == 0.34
+assert te.trans_duration("spin_zoom") == 0.30
+assert te.trans_duration("smooth_zoom_cross") == 0.26
+print(json.dumps({"ok": True}))
+`;
+  const unitRes = runPython(pyBin, ["-c", pyScript]);
+  assert.equal(unitRes.status, 0, unitRes.stderr);
+  assert.equal(JSON.parse(unitRes.stdout.trim()).ok, true);
+
+  // CLI list / preset / negative paths
+  const listRes = runPython(pyBin, [colorGradePy, "list"]);
+  assert.equal(listRes.status, 0, listRes.stderr);
+  assert.ok(JSON.parse(listRes.stdout).presets.crisp_clean);
+
+  const badPreset = runPython(pyBin, [colorGradePy, "preset", "does-not-exist"]);
+  assert.notEqual(badPreset.status, 0);
+  assert.match(badPreset.stderr, /Unknown grade preset/);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vct-py-edit-neg-"));
+  try {
+    const missingMp4 = path.join(tmpRoot, "missing.mp4");
+    const tlMissing = runPython(pyBin, [timelineViewPy, "--input", missingMp4, "--out", path.join(tmpRoot, "out.png")]);
+    assert.notEqual(tlMissing.status, 0);
+    assert.match(tlMissing.stderr, /Input media file not found:/);
+
+    const twMissing = runPython(pyBin, [twixtorEditPy, "analyze-clip", "--input", missingMp4]);
+    assert.notEqual(twMissing.status, 0);
+    assert.match(twMissing.stderr, /Input video file not found:/);
+
+    const twPlanMissing = runPython(pyBin, [twixtorEditPy, "render", "--plan", path.join(tmpRoot, "nope.json"), "--out", path.join(tmpRoot, "out.mp4")]);
+    assert.notEqual(twPlanMissing.status, 0);
+    assert.match(twPlanMissing.stderr, /Plan JSON not found:/);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

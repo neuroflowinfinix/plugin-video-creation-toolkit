@@ -28,17 +28,21 @@ Convert raw talking-head or voiceover recordings into clean, retake-free rough c
    - Use `small`, `medium`, or `turbo` for noisy audio or multilingual code-switching.
    - Review the compact summary and inspect artifacts under `.vct/transcripts/<slug>/`:
      - `words.json` — Word-level start/end timestamps.
-     - `cuts.json` — Keep/drop segments with reasons (`silence`, `retake`).
-     - `transcript.srt` — Time-aligned subtitles.
-     - `filter_complex.txt` — Ready-to-execute FFmpeg trim/concat graph.
+     - `cuts.json` — Keep/drop segments with reasons (`silence`, `filler`, `retake`) plus edge padding (`--cut-pad-ms`, default `25ms`).
+     - `transcript.srt` — Time-aligned full-phrase subtitles.
+     - `captions_short.srt` — Punchy 2-word uppercase vertical captions (`--short-caption-words`).
+     - `filter_complex.txt` — Ready-to-execute FFmpeg trim/concat graph with `30ms` anti-pop audio micro-fades (`--audio-fade-ms`) baked into every cut.
 
-3. **Review Cut Decisions Before Rendering:**
+3. **Review Cut Decisions Visually Before Rendering:**
    - Read only the relevant slices of `cuts.json` to confirm no intentional dramatic pauses or key phrases were marked for removal.
-   - Adjust `minSilenceMs` or `detectRetakes` to match the user's pacing preference, and record recurring preferences via `vct_learn(action: "add", category: "pacing")`.
+   - At ambiguous pauses, filler hits, or retakes, render a single visual composite strip:
+     `python tools/python/timeline_view.py --input footage/raw-take.mp4 --words-json .vct/transcripts/<slug>/words.json --cuts-json .vct/transcripts/<slug>/cuts.json --start 0 --end 20 --out .vct/review/cuts_0_20.png`
+   - Adjust `--min-silence-ms`, `--detect-fillers`, `--cut-pad-ms`, or `detectRetakes` to match the user's pacing preference, and record recurring preferences via `vct_learn(action: "add", category: "pacing")`.
 
-4. **Subject Cut-Out Overlays & Typography (Optional):**
+4. **Color Grading, Subject Cut-Out Overlays & Typography (Optional):**
+   - Generate a balanced FFmpeg grade via `python tools/python/color_grade.py preset neutral_punch` (or `auto --input footage/raw-take.mp4` for exposure/saturation and HDR→SDR tone mapping).
    - For talking-head callouts (text or charts layered behind the speaker), route through `vct_route` with `talking-head-callout` / `word-screen` shot presets and composite speaker foreground mattes or HyperFrames/FFmpeg overlays.
 
 5. **Render Following Core Gates:**
    - Follow [rules/AGENTS.md](../../rules/AGENTS.md) for asset consent, `vct_storyboard` inspection, `previewSeconds` smoke tests, and `async: true` polling.
-   - Render via `vct_render` (`engine: "ffmpeg"` or `"hyperframes"`), passing `captionsPath` to burn subtitles (or `useVoiceover: false` when keeping source dialogue) and `exportJianying: true` when an editable timeline draft is requested.
+   - Render via `vct_render` (`engine: "ffmpeg"` or `"hyperframes"`), passing `captionsPath` (`transcript.srt` or `captions_short.srt` for 9:16 Reels/Shorts) to burn subtitles, keeping `useVoiceover: false` for source dialogue, and passing `exportJianying: true` when an editable timeline draft is requested.

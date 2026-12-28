@@ -64,20 +64,21 @@ function createRouterTestEnv(prefix, { doctorReport } = {}) {
   };
 }
 
-test("lib/presets.js - loads all 35 presets, enforces immutability, and returns defensive clones", () => {
+test("lib/presets.js - loads all 36 presets, enforces immutability, and returns defensive clones", () => {
   assert.deepEqual(PRESET_CATEGORIES, ["brand-template", "style", "shot"]);
 
   const catalog = loadPresetCatalog();
   assert.equal(catalog.brandTemplates.length, 6);
-  assert.equal(catalog.styles.length, 14);
+  assert.equal(catalog.styles.length, 15);
   assert.equal(catalog.shots.length, 15);
-  assert.equal(catalog.all.length, 35);
+  assert.equal(catalog.all.length, 36);
   assert.equal(Object.isFrozen(catalog), true);
   assert.equal(Object.isFrozen(catalog.all), true);
   assert.equal(Object.isFrozen(catalog.styles[0]), true);
 
   const styles = listPresets({ category: "style" });
-  assert.equal(styles.length, 14);
+  assert.equal(styles.length, 15);
+  assert.ok(getPreset("kinetic-montage-clean", { category: "style" }));
   const firstStyle = styles[0];
   const originalName = firstStyle.name;
   const originalTag0 = firstStyle.tags[0];
@@ -95,9 +96,9 @@ test("lib/presets.js - loads all 35 presets, enforces immutability, and returns 
 });
 
 test("lib/presets.js - listPresets filters by category, engine, tag, query, and rejects invalid inputs", () => {
-  assert.equal(listPresets().length, 35);
+  assert.equal(listPresets().length, 36);
   assert.equal(listPresets({ category: "brand-templates" }).length, 6);
-  assert.equal(listPresets({ category: "styles" }).length, 14);
+  assert.equal(listPresets({ category: "styles" }).length, 15);
   assert.equal(listPresets({ category: "shots" }).length, 15);
 
   const hfStyles = listPresets({ category: "style", engine: "hyperframes" });

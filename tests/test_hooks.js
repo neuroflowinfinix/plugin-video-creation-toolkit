@@ -97,7 +97,7 @@ function parseFrontmatter(markdown) {
   return fields;
 }
 
-test("manifest, rules/AGENTS.md, and all 6 skills/*/SKILL.md contracts", () => {
+test("manifest, rules/AGENTS.md, and all 8 skills/*/SKILL.md contracts", () => {
   const hooksJsonPath = path.join(REPO_ROOT, "hooks.json");
   assert.equal(fs.existsSync(hooksJsonPath), true);
   const manifest = JSON.parse(fs.readFileSync(hooksJsonPath, "utf8"));
@@ -137,7 +137,9 @@ test("manifest, rules/AGENTS.md, and all 6 skills/*/SKILL.md contracts", () => {
     "brand-griller": ["vct_brand", "ask_question"],
     "talking-head-cut": ["cutOnSilenceMs", "vct_transcribe"],
     "motion-director": ["downbeatsSec", "vct_beat_sync"],
-    "visual-qa-learner": ["vct_storyboard", "vct_qa", "vct_learn"]
+    "visual-qa-learner": ["vct_storyboard", "vct_qa", "vct_learn"],
+    "kinetic-montage": ["twixtor_edit.py", "color_grade.py", "vct_beat_sync"],
+    "reverse-edit": ["timeline_view.py", "vct_probe", "vct_qa"]
   };
 
   for (const [skillName, expectedTokens] of Object.entries(skillExpectations)) {

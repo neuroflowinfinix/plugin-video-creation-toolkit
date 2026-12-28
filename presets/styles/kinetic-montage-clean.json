@@ -1,0 +1,48 @@
+{
+  "id": "kinetic-montage-clean",
+  "category": "style",
+  "name": "Kinetic Velocity Montage (Clean)",
+  "sourceFamily": "ffmpeg-montage",
+  "engine": "ffmpeg",
+  "compatibleEngines": [
+    "ffmpeg",
+    "hyperframes"
+  ],
+  "brandTemplate": "shorts-vertical",
+  "tags": [
+    "montage",
+    "velocity",
+    "slow-motion",
+    "beat-sync",
+    "vertical",
+    "reels",
+    "shorts",
+    "clean"
+  ],
+  "summary": "High-bitrate vertical velocity edit with true optical-flow slow motion, eased cross-blended transitions, clean crisp grading, and standalone punch captions.",
+  "tokens": {
+    "palette": [
+      "#0A0C10",
+      "#F4F6FA",
+      "#F4B848",
+      "#F03834",
+      "#5EB5D6"
+    ],
+    "typography": {
+      "heading": "Inter",
+      "body": "Inter",
+      "mono": "IBM Plex Mono"
+    },
+    "lighting": "Clean high-clarity finish with subtle cool shadows and warm highlights",
+    "camera": "Subject-tight framing, eased push-in zooms (1.03-1.06 -> 1.00), gentle beat shake",
+    "postFx": [
+      "crisp-two-band-unsharp",
+      "optical-flow-slow-mo",
+      "odd-grid-radial-tunnel"
+    ]
+  },
+  "promptHints": [
+    "Audit every source clip for duplicate frames before applying slow motion; never speed up montage clips.",
+    "Use standalone punch captions when switching phrases rather than keeping stale surrounding lines on screen."
+  ]
+}

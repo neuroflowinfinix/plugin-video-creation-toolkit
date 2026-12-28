@@ -22,11 +22,14 @@
     "9:16",
     "1:1"
   ],
-  "summary": "Frame-accurate visual cuts and micro-zooms locked directly to librosa beat and onset markers.",
+  "summary": "Frame-accurate visual cuts, true optical-flow slow motion (<=1.00x), and eased cross-blended transitions locked directly to librosa beat and onset markers.",
   "parameters": {
     "snapMode": "downbeat-and-onset",
-    "minClipFrames": 12,
-    "punchZoomOnDownbeat": 1.03,
+    "minClipFrames": 18,
+    "punchZoomOnDownbeat": 1.04,
+    "transitionDurationSec": 0.26,
+    "velocityRange": [0.42, 1.0],
+    "audioFadeMs": 30,
     "flashTransitionFrames": 0
   },
   "inputs": [
@@ -34,5 +37,5 @@
     "beatSyncJson",
     "audioTrack"
   ],
-  "notes": "Run vct_beat_sync first so clip cuts land on beatFrames. Prefer clean hard cuts over white flash frames."
+  "notes": "Run analyze-clip (twixtor_edit.py) to audit duplicate frames and active crop bounds, then run vct_beat_sync so cuts and eased transitions lock to exact beat frames."
 }

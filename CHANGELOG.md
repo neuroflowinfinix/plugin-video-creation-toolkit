@@ -2,6 +2,15 @@
 
 All notable changes to `antigravity-plugin-video-creation-toolkit` will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Kinetic Velocity Montage Workflow & Local Engine:** Added a guided beat-synced montage workflow, clean velocity-edit style preset, source clip audit (resolution, true frame rate, duplicate-frame detection, letterbox bounds, and sharpness), true source-frame-rate slow motion, logo-safe vertical framing, eased cross-blended transitions, standalone punch captions, and smooth radial tunnel finales.
+- **Reference-Edit Breakdown Workflow:** Added a local, credit-free workflow to analyze pacing, cut timestamps, caption layout, transitions, and beat drops from any user-supplied reference video before rebuilding with your own footage.
+- **Visual Timeline Review Strips:** Added a single-image timeline composite generator combining filmstrip thumbnails, audio waveforms, word labels, and shaded cut candidates so edit boundaries can be reviewed quickly before rendering.
+- **Color-Grading Presets & Automatic Adjustment:** Added seven curated color-grading looks alongside automatic exposure, contrast, saturation, and HDR-to-SDR tone-mapping support.
+- **Smoother Talking-Head Rough Cuts & Short-Form Captions:** Added filler-word trimming, configurable cut-edge padding, smooth 30ms anti-pop audio edge fades at every cut, and automatic punchy two-word uppercase vertical caption files.
+
 ## [2.1.0] - 2026-12-23
 
 ### Added
