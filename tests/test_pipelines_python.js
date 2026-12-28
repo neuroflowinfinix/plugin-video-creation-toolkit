@@ -460,6 +460,52 @@ print(json.dumps({"ok": True}))
     const twPlanMissing = runPython(pyBin, [twixtorEditPy, "render", "--plan", path.join(tmpRoot, "nope.json"), "--out", path.join(tmpRoot, "out.mp4")]);
     assert.notEqual(twPlanMissing.status, 0);
     assert.match(twPlanMissing.stderr, /Plan JSON not found:/);
+
+    // scene_smart.py unit & CLI checks
+    const sceneSmartPy = path.join(PY_TOOLS_DIR, "scene_smart.py");
+    const ssScript = `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(PY_TOOLS_DIR)})
+import scene_smart as ss
+import twixtor_edit as te
+
+# Multi-speaker safe crop keeps both faces inside frame with margin
+rect = ss.compute_safe_crop_rect(1080, 608, [
+    {"x": 200, "y": 100, "w": 120, "h": 140},
+    {"x": 460, "y": 110, "w": 110, "h": 130},
+])
+assert rect[0] < 200 and rect[2] > 570 and rect[1] < 100 and rect[3] > 240, rect
+
+# 5-landmark frontal score penalizes extreme yaw asymmetry
+frontal = ss.face_frontal_score({"confidence": 0.95, "landmarks": [[100, 100], [160, 100], [130, 125]]})
+turned = ss.face_frontal_score({"confidence": 0.95, "landmarks": [[100, 100], [160, 100], [178, 125]]})
+assert frontal > turned, (frontal, turned)
+
+# Transition variety never repeats consecutively
+trs = ss.pick_varied_transitions(12)
+assert trs[0] == "none" and all(trs[i] != trs[i - 1] for i in range(1, len(trs))), trs
+
+# C1 Catmull-Rom spline camera stays clamped and smooth
+sp0 = te.eval_camera_path([[0.0, 0.2, 0.4, 1.0, 0.0], [1.0, 0.6, 0.5, 1.08, 1.0]], 0.5)
+assert 0.35 < sp0[0] < 0.45 and 1.03 < sp0[2] < 1.05, sp0
+assert te.eval_camera_path([], 0.5) is None
+print(json.dumps({"ok": True}))
+`;
+    const ssUnit = runPython(pyBin, ["-c", ssScript]);
+    assert.equal(ssUnit.status, 0, ssUnit.stderr);
+    assert.equal(JSON.parse(ssUnit.stdout.trim()).ok, true);
+
+    const backendsRes = runPython(pyBin, [twixtorEditPy, "backends"]);
+    assert.equal(backendsRes.status, 0, backendsRes.stderr);
+    assert.equal(JSON.parse(backendsRes.stdout).ok, true);
+
+    const scMissing = runPython(pyBin, [sceneSmartPy, "detect-scenes", "--input", missingMp4]);
+    assert.notEqual(scMissing.status, 0);
+    assert.match(scMissing.stderr, /Input video not found:/);
+
+    const diffMissing = runPython(pyBin, [sceneSmartPy, "diff-ref", "--rendered", missingMp4, "--reference", missingMp4]);
+    assert.notEqual(diffMissing.status, 0);
+    assert.match(diffMissing.stderr, /Rendered video not found:/);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

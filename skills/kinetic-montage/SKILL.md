@@ -9,14 +9,15 @@ Build smooth, high-bitrate, beat-locked music edits locally without paid plugins
 
 ## Workflow
 
-1. **Audit Every Source Clip First (`analyze-clip`):**
-   - Run `python tools/python/twixtor_edit.py analyze-clip --input <clip> --start <sec> --frames 30` on each candidate clip.
-   - Check `likelyFakeHighFps`, `duplicateFrameRatio`, `activeRows`, and `sharpnessScore`.
+1. **Audit Every Source Clip First (`analyze-clip` & `scene_smart.py`):**
+   - Run `python tools/python/twixtor_edit.py backends` to see available local AI tools (YuNet, `rife-ncnn-vulkan`, `realesrgan-ncnn-vulkan`, `rembg`).
+   - Run `python tools/python/scene_smart.py detect-scenes --input <clip>` and `detect-watermarks --input <clip>` to isolate single-cut windows (`ss .. se_max`) and exclude letterbox bars or static corner logos automatically.
+   - Run `python tools/python/scene_smart.py analyze-faces --input <clip> --start <s> --end <e>` to verify frontal 5-landmark face quality (rejecting back-of-head/dark/hazy shots) and obtain multi-speaker `safeCropRect` plus smooth C1 `cameraPath` keyframes.
+   - Run `python tools/python/twixtor_edit.py analyze-clip --input <clip> --start <sec> --frames 30` to catch `likelyFakeHighFps` duplicate-frame packs and verify sharpness.
    - Prefer genuine high-bitrate native sources over repeated-frame packs. When mixed frame rates are unavoidable (for example `23.976fps` or `30fps` mixed with `60fps`), rely on `twixtor_edit.py`'s source-FPS velocity scaling so slow motion never accidentally speeds up.
-   - Crop out letterbox bars (`activeRows`) and corner logos via `crop_y` or `crop_rect` before scaling vertically.
 
-2. **Extract Beat & Drop Grid (`vct_beat_sync`):**
-   - Call `vct_beat_sync` at the target output FPS (typically `60` for velocity edits) to capture `bpm`, `beatsSec`, `downbeatsSec`, and `onsetsSec`.
+2. **Extract Beat, Kick & Sub-Bass Drop Grid (`vct_beat_sync`):**
+   - Call `vct_beat_sync` at the target output FPS (typically `60` for velocity edits) to capture `bpm`, `primaryDropSec`, `dropCandidatesSec`, `kickTimesSec`, `beatsSec`, `downbeatsSec`, `onsetsSec`, and `energyCurve`.
    - Structure pacing in clear acts:
      - **Act 1 (Setup / Dialogue / Hook):** tight subject-only crops on a clean matte canvas (avoid blurred sidebars unless requested). Keep stacked hook captions clean and swap to a **standalone** punch word when shifting phrasing so no leftover surrounding words remain.
      - **Act 2 (Drop & Montage):** unique, non-overlapping source windows of nearly equal beat length, U-shaped optical-flow slow motion (`<= 1.00×`, never sped up), and hard `se_max` clamps so transition tail padding never crosses into the next camera cut.

@@ -25,6 +25,6 @@ Break down any user-supplied reference video locally using contact sheets, audio
 4. **Verify Cuts Visually (`timeline_view.py`):**
    - Run `python tools/python/timeline_view.py --input <ref> --out .vct/review/ref_timeline.png --start <s> --end <e>` on dense dialogue or drop sections to inspect waveform peaks alongside video frames in a single PNG.
 
-5. **Rebuild & Side-by-Side QA:**
+5. **Rebuild & Quantitative Side-by-Side QA:**
    - Map the extracted grammar (timing, transition durations, caption hierarchy, color feel) onto the user's own approved footage and audio via `motion-director` (HyperFrames) or `kinetic-montage` (`twixtor_edit.py`).
-   - Run `vct_qa` and compare side-by-side contact sheets of the rendered draft against the reference's act structure, pacing, and readability before final export.
+   - Run `vct_qa`, compare side-by-side contact sheets, and run `python tools/python/scene_smart.py diff-ref --rendered <out.mp4> --reference <ref.mp4>` to record objective `SSIM` and `PSNR` parity before final export.

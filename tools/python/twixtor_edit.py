@@ -349,26 +349,139 @@ def _resolve_media(path_str: str, base_dir: Path) -> Path:
     return p
 
 
-def _render_caption_rgba(width: int, lead: str, mid: str, script: str, mid_rgb: tuple[int, int, int]) -> Any:
-    import numpy as np  # type: ignore
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont  # type: ignore
+def eval_camera_path(path_pts: list[list[float]], lt: float) -> tuple[float, float, float, float] | None:
+    """Evaluate a C1 Catmull-Rom spline camera path [[t, cx, cy, zoom, rotDeg], ...] at normalized time lt."""
+    if not path_pts:
+        return None
+    pts = sorted([[float(v) for v in p[:5]] + ([0.0] * max(0, 5 - len(p))) for p in path_pts], key=lambda p: p[0])
+    t = clamp(lt)
+    if len(pts) == 1 or t <= pts[0][0]:
+        return (pts[0][1], pts[0][2], pts[0][3], pts[0][4])
+    if t >= pts[-1][0]:
+        return (pts[-1][1], pts[-1][2], pts[-1][3], pts[-1][4])
+    idx = 0
+    for i in range(len(pts) - 1):
+        if pts[i][0] <= t <= pts[i + 1][0]:
+            idx = i
+            break
+    p0 = pts[max(0, idx - 1)]
+    p1 = pts[idx]
+    p2 = pts[idx + 1]
+    p3 = pts[min(len(pts) - 1, idx + 2)]
+    span = max(1e-6, p2[0] - p1[0])
+    u = clamp((t - p1[0]) / span)
+    u2, u3 = u * u, u * u * u
+    out: list[float] = []
+    for k in range(1, 5):
+        v0, v1, v2, v3 = p0[k], p1[k], p2[k], p3[k]
+        val = 0.5 * ((2.0 * v1) + (-v0 + v2) * u + (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * u2 + (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * u3)
+        out.append(float(val))
+    return (clamp(out[0]), clamp(out[1]), max(0.85, out[2]), out[3])
 
-    ch = 320
-    font_sm = ImageFont.load_default()
-    font_lg = font_sm
+
+def detect_ai_backends() -> dict[str, Any]:
+    """Portably probe optional AI enhancement binaries and Python packages."""
+    import importlib.util
+    import os
+    import shutil
+
+    yunet_candidates = [
+        Path(os.environ["VCT_YUNET_MODEL"]).expanduser() if os.environ.get("VCT_YUNET_MODEL") else None,
+        Path.cwd() / ".vct" / "models" / "face_detection_yunet_2023mar.onnx",
+        Path.home() / ".cache" / "vct" / "models" / "face_detection_yunet_2023mar.onnx",
+    ]
+    yunet_path = next((str(p) for p in yunet_candidates if p and p.is_file() and p.stat().st_size > 10_000), None)
+    return {
+        "ok": True,
+        "opencvDisOpticalFlow": importlib.util.find_spec("cv2") is not None,
+        "yunetFaceDetector": {"available": yunet_path is not None, "modelPath": yunet_path},
+        "rifeNcnnVulkan": {"available": shutil.which("rife-ncnn-vulkan") is not None, "path": shutil.which("rife-ncnn-vulkan")},
+        "realesrganNcnnVulkan": {"available": shutil.which("realesrgan-ncnn-vulkan") is not None, "path": shutil.which("realesrgan-ncnn-vulkan")},
+        "rembgMatting": importlib.util.find_spec("rembg") is not None,
+        "pySceneDetect": importlib.util.find_spec("scenedetect") is not None,
+        "fasterWhisper": importlib.util.find_spec("faster_whisper") is not None,
+    }
+
+
+def _discover_font(role: str, size: int, explicit_path: str = "") -> Any:
+    from PIL import ImageFont  # type: ignore
+
+    role_candidates = {
+        "display": [
+            "/usr/share/fonts/opentype/inter/InterDisplay-BlackItalic.otf",
+            "/usr/share/fonts/opentype/bebas-neue/BebasNeue-Regular.otf",
+            "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
+            "/System/Library/Fonts/Supplemental/Impact.ttf",
+            "C:/Windows/Fonts/impact.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ],
+        "lead": [
+            "/usr/share/fonts/opentype/inter/Inter-Bold.otf",
+            "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "C:/Windows/Fonts/arialbd.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ],
+        "script": [
+            "/usr/share/fonts/truetype/freefont/FreeSerifBoldItalic.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf",
+            "C:/Windows/Fonts/georgiaz.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
+        ],
+    }
+    candidates = ([explicit_path] if explicit_path else []) + role_candidates.get(role, role_candidates["lead"])
+    for c in candidates:
+        if c and Path(c).is_file():
+            try:
+                return ImageFont.truetype(c, size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+def _draw_tracked(draw: Any, txt: str, y: int, fnt: Any, tracking: int, fill: Any, cw: int) -> None:
+    if not txt:
+        return
+    tw = sum(draw.textlength(ch, font=fnt) for ch in txt) + tracking * max(0, len(txt) - 1)
+    x = (cw - tw) * 0.5
+    for ch in txt:
+        draw.text((x, y), ch, font=fnt, fill=fill)
+        x += draw.textlength(ch, font=fnt) + tracking
+
+
+def _render_caption_rgba(
+    width: int,
+    lead: str,
+    mid: str,
+    script: str,
+    mid_rgb: tuple[int, int, int],
+    *,
+    font_path: str = "",
+) -> Any:
+    import numpy as np  # type: ignore
+    from PIL import Image, ImageDraw, ImageFilter  # type: ignore
+
+    scale = max(0.35, width / 1080.0)
+    ch = max(140, int(round(320 * scale)))
+    f_lead = _discover_font("lead", max(12, int(round(30 * scale))))
+    mid_px = max(20, int(round((84 if (not lead and not script) else 58) * scale)))
+    f_mid = _discover_font("display", mid_px, explicit_path=font_path)
+    f_scr = _discover_font("script", max(18, int(round(56 * scale))))
     canvas = np.zeros((ch, width, 4), dtype=np.float32)
 
-    def draw_line(txt: str, y: int, fnt: Any, rgb: tuple[int, int, int], glow: bool) -> None:
+    def draw_line(txt: str, y: int, fnt: Any, tracking: int, rgb: tuple[int, int, int], glow: bool) -> None:
         if not txt:
             return
         m = Image.new("L", (width, ch), 0)
-        d = ImageDraw.Draw(m)
-        tw = d.textlength(txt, font=fnt)
-        d.text(((width - tw) * 0.5, y), txt, font=fnt, fill=255)
-        sh = np.roll(np.asarray(m.filter(ImageFilter.GaussianBlur(5)), dtype=np.float32) / 255.0, 4, axis=0)
-        canvas[:, :, 3] = np.clip(canvas[:, :, 3] + sh * 0.85 * (1.0 - canvas[:, :, 3]), 0.0, 1.0)
+        _draw_tracked(ImageDraw.Draw(m), txt, y, fnt, tracking, 255, width)
+        sh = np.roll(np.roll(np.asarray(m.filter(ImageFilter.GaussianBlur(max(2.0, 6.0 * scale))), dtype=np.float32) / 255.0, max(2, int(round(4 * scale))), axis=0), 2, axis=1)
+        canvas[:, :, 3] = np.clip(canvas[:, :, 3] + sh * 0.86 * (1.0 - canvas[:, :, 3]), 0.0, 1.0)
         if glow:
-            ga = (np.asarray(m.filter(ImageFilter.GaussianBlur(9)), dtype=np.float32) / 255.0) * 0.72
+            g_wide = np.asarray(m.filter(ImageFilter.GaussianBlur(max(3.0, 10.0 * scale))), dtype=np.float32) / 255.0
+            g_tight = np.asarray(m.filter(ImageFilter.GaussianBlur(max(1.5, 3.5 * scale))), dtype=np.float32) / 255.0
+            ga = np.clip(g_wide * 0.44 + g_tight * 0.52, 0.0, 1.0) * 0.80
             for ci, val in enumerate(rgb):
                 canvas[:, :, ci] = canvas[:, :, ci] * (1.0 - ga) + (val / 255.0) * ga
             canvas[:, :, 3] = np.clip(canvas[:, :, 3] + ga * (1.0 - canvas[:, :, 3]), 0.0, 1.0)
@@ -378,12 +491,12 @@ def _render_caption_rgba(width: int, lead: str, mid: str, script: str, mid_rgb: 
         canvas[:, :, 3] = np.clip(canvas[:, :, 3] + mf, 0.0, 1.0)
 
     if lead:
-        draw_line(lead, 60, font_sm, (248, 250, 252), False)
+        draw_line(lead, int(round(48 * scale)), f_lead, max(1, int(round(6 * scale))), (248, 250, 252), False)
     if mid:
-        y_mid = 148 if (not lead and not script) else 118
-        draw_line(mid, y_mid, font_lg, mid_rgb, True)
+        y_mid = (ch - mid_px) // 2 - int(round(8 * scale)) if (not lead and not script) else int(round(92 * scale))
+        draw_line(mid, y_mid, f_mid, max(1, int(round(2 * scale))), mid_rgb, True)
     if script:
-        draw_line(script, 178, font_sm, (246, 206, 120), True)
+        draw_line(script, int(round((94 * scale) + mid_px)), f_scr, 1, (246, 206, 120), True)
     return np.clip(canvas * 255.0, 0, 255).astype(np.uint8)
 
 
@@ -404,7 +517,40 @@ def _blend_rgba_center(dst_bgr: Any, ov_rgba: Any, center_y: int, opacity: float
     dst_bgr[y0:y1, : sub.shape[1]] = np.clip(roi * (1.0 - a) + bgr * a, 0, 255).astype(np.uint8)
 
 
-def render_from_plan(plan_path: Path, out_path: Path, ffmpeg_bin: str = "ffmpeg") -> dict[str, Any]:
+def _write_qa_sheet(video_path: Path, out_sheet: Path, duration_sec: float) -> None:
+    import cv2  # type: ignore
+    import numpy as np  # type: ignore
+
+    cap = cv2.VideoCapture(str(video_path))
+    cols, rows = 4, 3
+    tw, th = 270, 480
+    sheet = np.zeros((rows * th, cols * tw, 3), dtype=np.uint8)
+    ts_list = np.linspace(0.05, max(0.06, duration_sec - 0.08), cols * rows)
+    for i, ts in enumerate(ts_list):
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(ts) * 1000.0)
+        ok, frm = cap.read()
+        if not ok:
+            continue
+        r, c = divmod(i, cols)
+        tile = cv2.resize(frm, (tw, th), interpolation=cv2.INTER_AREA)
+        cv2.rectangle(tile, (0, 0), (tw, 26), (10, 12, 16), -1)
+        cv2.putText(tile, f"{ts:05.2f}s", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (90, 235, 255), 1, cv2.LINE_AA)
+        sheet[r * th : (r + 1) * th, c * tw : (c + 1) * tw] = tile
+    cap.release()
+    out_sheet.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_sheet), sheet)
+
+
+def render_from_plan(
+    plan_path: Path,
+    out_path: Path,
+    ffmpeg_bin: str = "ffmpeg",
+    *,
+    upload_out: Path | None = None,
+    sheet_out: Path | None = None,
+) -> dict[str, Any]:
+    import tempfile
+
     import cv2  # type: ignore
     import numpy as np  # type: ignore
 
@@ -522,17 +668,27 @@ def render_from_plan(plan_path: Path, out_path: Path, ffmpeg_bin: str = "ffmpeg"
             canvas[y0 : y0 + copy_h, :] = band[:copy_h, :]
             return canvas
 
-        z0, z1 = float(sh.get("z0", 1.05)), float(sh.get("z1", 1.00))
-        zoom = z0 + (z1 - z0) * ease_out_expo(min(1.0, lt * 1.30))
+        spline_val = eval_camera_path(sh.get("cameraPath") or [], lt)
+        if spline_val is not None:
+            cx_n, cy_n, z_sp, rot_sp = spline_val
+            zoom = z_sp
+            ang_base = rot_sp
+        else:
+            cx_n = float(sh.get("cx", 0.5))
+            cy_n = float(sh.get("cy", 0.5))
+            z0, z1 = float(sh.get("z0", 1.05)), float(sh.get("z1", 1.00))
+            zoom = z0 + (z1 - z0) * ease_out_expo(min(1.0, lt * 1.30))
+            ang_base = 0.0
+
         bp = float(math.exp(-float(np.min(np.abs(kicks - t))) * 16.0)) if kicks.size else 0.0
         shk = float(sh.get("shake", 0.44))
         pan_x = shk * 14.0 * math.sin(t * 72.0 + idx * 1.7) * bp
         pan_y = shk * 14.0 * math.cos(t * 58.0 + idx * 2.3) * bp
-        ang = shk * 1.2 * math.sin(t * 46.0 + idx) * bp
+        ang = ang_base + shk * 1.2 * math.sin(t * 46.0 + idx) * bp
         sw_h, sw_w = src.shape[:2]
         sc = max(out_w / sw_w, out_h / sw_h) * 1.02 * (zoom + 0.022 * bp)
-        scx = float(sh.get("cx", 0.5)) * sw_w
-        scy = float(sh.get("cy", 0.5)) * sw_h
+        scx = cx_n * sw_w
+        scy = cy_n * sw_h
         half_vw, half_vh = (out_w * 0.5) / sc, (out_h * 0.5) / sc
         if sw_w > 2 * half_vw:
             scx = clamp(scx, half_vw, sw_w - half_vw)
@@ -542,7 +698,11 @@ def render_from_plan(plan_path: Path, out_path: Path, ffmpeg_bin: str = "ffmpeg"
         m[0, 2] += (out_w * 0.5 - scx) + pan_x
         m[1, 2] += (out_h * 0.5 - scy) + pan_y
         warped = cv2.warpAffine(src, m, (out_w, out_h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
-        return apply_crisp_cc(warped, lut, soft_cc=False)
+        out_frm = apply_crisp_cc(warped, lut, soft_cc=False)
+        if sh.get("flash") and (t - float(sh["s"])) < 0.08:
+            fa = (1.0 - (t - float(sh["s"])) / 0.08) * 0.28
+            out_frm = cv2.addWeighted(out_frm, 1.0 - fa, np.full_like(out_frm, 255), fa, 0)
+        return out_frm
 
     captions = [
         {
@@ -554,6 +714,7 @@ def render_from_plan(plan_path: Path, out_path: Path, ffmpeg_bin: str = "ffmpeg"
                 str(c.get("mid") or ""),
                 str(c.get("script") or ""),
                 tuple(int(v) for v in (c.get("rgb") or [244, 184, 72])[:3]),  # type: ignore[arg-type]
+                font_path=str(c.get("fontPath") or ""),
             ),
             "y": int(round(float(c.get("yRatio", 0.635)) * out_h)),
         }
@@ -572,47 +733,20 @@ def render_from_plan(plan_path: Path, out_path: Path, ffmpeg_bin: str = "ffmpeg"
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ff_cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "bgr24",
-        "-s",
-        f"{out_w}x{out_h}",
-        "-r",
-        str(out_fps),
-        "-i",
-        "-",
+        ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{out_w}x{out_h}", "-r", str(out_fps),
+        "-i", "-",
     ]
     if audio_path is not None:
         ff_cmd += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-shortest"]
     ff_cmd += [
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        str(crf),
-        "-profile:v",
-        "high",
-        "-pix_fmt",
-        "yuv420p",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-colorspace",
-        "bt709",
-        "-movflags",
-        "+faststart",
+        "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
+        "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-movflags", "+faststart",
         str(out_path),
     ]
-
-    import tempfile
 
     total_frames = max(1, int(round(total_dur * out_fps)))
     with tempfile.TemporaryFile() as err_f:
@@ -660,9 +794,32 @@ def render_from_plan(plan_path: Path, out_path: Path, ffmpeg_bin: str = "ffmpeg"
     if rc != 0:
         fail(f"FFmpeg exited {rc}: {err_bytes.decode('utf-8', errors='replace')[:400]}")
 
+    if upload_out is not None:
+        upload_out.parent.mkdir(parents=True, exist_ok=True)
+        up_cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(out_path),
+            "-c:v", "libx264", "-preset", "slow", "-crf", "14",
+            "-profile:v", "high", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-movflags", "+faststart", "-c:a", "copy",
+            str(upload_out),
+        ]
+        with tempfile.TemporaryFile() as up_err:
+            uproc = subprocess.Popen(up_cmd, stdout=subprocess.DEVNULL, stderr=up_err)
+            urc = uproc.wait()
+            up_err.seek(0)
+            if urc != 0:
+                fail(f"Upload encode failed ({urc}): {up_err.read().decode('utf-8', errors='replace')[:300]}")
+
+    if sheet_out is not None:
+        _write_qa_sheet(out_path, sheet_out, total_dur)
+
     return {
         "ok": True,
         "outputPath": str(out_path),
+        "uploadPath": str(upload_out) if upload_out else None,
+        "sheetPath": str(sheet_out) if sheet_out else None,
         "width": out_w,
         "height": out_h,
         "fps": out_fps,
@@ -679,6 +836,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="VCT optical-flow velocity montage and vertical framing CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("backends", help="Check available local AI interpolation, upscaling, matting, and face backends")
+
     p_an = sub.add_parser("analyze-clip", help="Audit source FPS, letterbox rows, duplicate-frame ratio, and sharpness")
     p_an.add_argument("--input", required=True, help="Path to source video file")
     p_an.add_argument("--start", type=float, default=0.0, help="Start offset in seconds")
@@ -687,9 +846,15 @@ def main() -> None:
     p_ren = sub.add_parser("render", help="Render a montage timeline from a JSON plan")
     p_ren.add_argument("--plan", required=True, help="Path to montage JSON plan")
     p_ren.add_argument("--out", required=True, help="Output MP4 path")
+    p_ren.add_argument("--upload-out", default="", help="Optional CRF 14 slow +faststart upload MP4 path")
+    p_ren.add_argument("--sheet", default="", help="Optional visual QA contact sheet PNG path")
     p_ren.add_argument("--ffmpeg-path", default="ffmpeg")
 
     args = parser.parse_args()
+    if args.command == "backends":
+        print(json.dumps(detect_ai_backends(), indent=2))
+        return
+
     if args.command == "analyze-clip":
         input_path = Path(args.input).resolve()
         if not input_path.is_file():
@@ -716,7 +881,9 @@ def main() -> None:
             from PIL import Image  # noqa: F401  # type: ignore
         except ImportError as exc:
             fail(f"Missing montage dependency ({exc.name}). Install with: pip install opencv-python-headless pillow numpy")
-        print(json.dumps(render_from_plan(plan_path, Path(args.out).resolve(), args.ffmpeg_path), indent=2))
+        up_p = Path(args.upload_out).resolve() if args.upload_out else None
+        sh_p = Path(args.sheet).resolve() if args.sheet else None
+        print(json.dumps(render_from_plan(plan_path, Path(args.out).resolve(), args.ffmpeg_path, upload_out=up_p, sheet_out=sh_p), indent=2))
 
 
 if __name__ == "__main__":
